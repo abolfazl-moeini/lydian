@@ -1,10 +1,12 @@
 node_modules/
 dist/
-evidence/
+recorder-extension/dist/
 coverage/
-*.env
+evidence/
+.env
 .env.*
+*.env
 !.env.example
-.DS_Store
 *.log
 npm-debug.log*
+.DS_Store

@@ -1,7 +1,7 @@
-# سند نیازمندی‌های محصول (PRD) — سیستم E2E چندپلتفرمی برای ASF
+# سند نیازمندی‌های محصول (PRD) — Lydian، سیستم E2E چندپلتفرمی برای ASF
 
 - **تاریخ:** ۲۷ نوامبر ۲۰۲۶
-- **پروژه میزبان:** `/Users/moeini/Dev/e2e`
+- **پروژه میزبان:** `/Users/moeini/Dev/lydian`
 - **ارکستراتور بالادستی:** [`asf-v6`](/Users/moeini/Dev/asf-v6) (`asf-router` → `asf-factory` → `asf-wordpress` / Derivatives)
 - **پروژه مرجع (Reference Target):** [`spot`](/Users/moeini/Dev/spot) (Web Laravel/Filament/Livewire + Mobile Flutter + Desktop Rust/Slint)
 

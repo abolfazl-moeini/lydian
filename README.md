@@ -1,4 +1,4 @@
-# سیستم E2E — موتور تست فرآیندهای تجاری چندپلتفرمی و دیباگ فنی با AI
+# Lydian — موتور E2E چندپلتفرمی و دیباگ فنی با AI
 
 این مخزن مستندات طراحی، قوانین ایجنت‌ها، فهرست ابزارهای Open-Source، سند نیازمندی‌ها (PRD)، معماری فنی و پلن پیاده‌سازی سیستم **Cross-Platform Business-Workflow E2E & Technical Debugging** را نگه می‌دارد.
 
@@ -15,3 +15,29 @@
 | ۵ | [PRD.md](./PRD.md) | سند کامل نیازمندی‌های محصول، اهداف، الزامات کارکردی، اتصال به `asf-v6` و معیارهای پذیرش |
 | ۶ | [POC_PLAN.md](./POC_PLAN.md) | سناریوی مرجع چندکاربره و چندپلتفرمی، پروتکل ۵ باگ کاشته‌شده و چک‌لیست ۱۲گانه قبولی |
 | ۷ | [RESEARCH_AND_TOOLING.md](./RESEARCH_AND_TOOLING.md) | گزارش کامل غربالگری و مقایسه ابزارهای Open-Source، تجاری و ممیزی کدسطحی اکوسیستم `prooflinedev` |
+
+## شروع توسعه
+
+```sh
+npm install
+npm run typecheck
+npm run lint
+npm test
+```
+
+فیکسچر آزمایشی را در یک ترمینال اجرا کنید:
+
+```sh
+npm run sandbox
+```
+
+سپس سناریوی نمونه را از ترمینال دیگر اجرا کنید:
+
+```sh
+npm run lydian -- doctor --manifest manifests/sandbox.manifest.yaml --json
+npm run lydian -- run --manifest manifests/sandbox.manifest.yaml --feature features/sandbox-workflow.feature
+npm run build:recorder
+./scripts/launch-recorder-profile.sh
+```
+
+فیکسچر فقط روی `127.0.0.1` گوش می‌دهد. خطاهای کاشته‌شده را می‌توان با `SEEDED_BUGS=1` تا `SEEDED_BUGS=5` فعال کرد. رکوردر دستی Chrome فقط روی پروفایل ایزوله اجرا می‌شود و CDP تب را تا زمان توقف ضبط در اختیار می‌گیرد. ورودی صوتی در `lydian compile --audio` به سرویس محلی `whisper-server` و `ffmpeg` نیاز دارد؛ سناریوهای دارای `@low-confidence` تا پاسخ به پرسش‌هایشان اجرا نمی‌شوند.

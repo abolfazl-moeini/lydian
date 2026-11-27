@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lydian recorder</title></head>
+  <body>
+    <main>
+      <h1>Lydian recorder</h1>
+      <p id="state">Stopped</p>
+      <label>Local ingest URL <input id="ingest" value="http://127.0.0.1:8765/api/ingest"></label>
+      <label>Note <textarea id="note" rows="3"></textarea></label>
+      <button id="start">Start manual recording</button>
+      <button id="stop" disabled>Stop and package</button>
+      <button id="upload" disabled>Send to local Lydian</button>
+      <p id="message" role="status"></p>
+    </main>
+    <script type="module" src="dist/sidepanel.js"></script>
+  </body>
+</html>
