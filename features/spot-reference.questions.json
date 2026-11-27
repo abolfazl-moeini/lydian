@@ -1,0 +1,14 @@
+[
+  {
+    "question": "Which exact student and administrator workflow should the reference scenario cover?",
+    "reason": "The repository contains several course, device, playback, and license workflows; selecting one without confirmation would guess a business rule."
+  },
+  {
+    "question": "What local backend URL and synthetic test account credentials should be used?",
+    "reason": "The manifest uses Laravel's common local URL as a placeholder, and no test credentials were provided."
+  },
+  {
+    "question": "Which test build and launch command should Lydian use for the mobile and desktop apps?",
+    "reason": "The repositories contain platform-specific launch paths and the correct test targets are not specified."
+  }
+]

@@ -1,0 +1,14 @@
+project: lydian-sandbox
+reset_hook: POST /__test/reset
+targets:
+  web_portal:
+    type: web
+    driver: playwright
+    base_url: http://127.0.0.1:4173
+actors:
+  applicant:
+    role: applicant
+    allowed_targets: [web_portal]
+  reviewer:
+    role: reviewer
+    allowed_targets: [web_portal]

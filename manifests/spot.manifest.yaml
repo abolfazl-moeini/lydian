@@ -1,0 +1,25 @@
+project: spot-reference
+reset_hook: APP_ENV=testing php artisan migrate:fresh --seed
+targets:
+  web_portal:
+    type: web
+    driver: playwright
+    base_url: http://127.0.0.1:8000
+  api:
+    type: http
+    base_url: http://127.0.0.1:8000/api
+  mobile_app:
+    type: mobile_flutter
+    driver: marionette_mcp
+    regression_driver: patrol
+  desktop_app:
+    type: desktop_native
+    driver: xa11y
+    app_name: Spot
+actors:
+  admin:
+    role: admin
+    allowed_targets: [web_portal, api, desktop_app]
+  student:
+    role: student
+    allowed_targets: [web_portal, api, mobile_app, desktop_app]
