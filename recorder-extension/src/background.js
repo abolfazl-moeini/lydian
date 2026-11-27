@@ -67,12 +67,47 @@ async function capture(name) {
 function installPageRecorder() {
   if (window.__lydianRecorder) return;
   window.__lydianRecorder = true;
+  const isSensitive = (element) => {
+    const type = element instanceof HTMLInputElement ? element.type : '';
+    const attrs = `${type} ${element.getAttribute('name') ?? ''} ${element.getAttribute('id') ?? ''} ${element.getAttribute('autocomplete') ?? ''}`;
+    return /password|token|secret|key|email/i.test(attrs);
+  };
+  const labelFor = (element) => {
+    const aria = element.getAttribute('aria-label')?.trim();
+    if (aria) return aria.slice(0, 120);
+    const id = element.getAttribute('id');
+    if (id) {
+      const linked = document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent?.trim();
+      if (linked) return linked.slice(0, 120);
+    }
+    const wrapped = element.closest('label')?.textContent?.trim();
+    if (wrapped) return wrapped.slice(0, 120);
+    const attr = element.getAttribute('placeholder') || element.getAttribute('name') || id || element.textContent?.trim();
+    return (attr ?? element.tagName).slice(0, 120);
+  };
+  const selectorFor = (element) => {
+    const id = element.getAttribute('id');
+    if (id) return `#${id}`;
+    const name = element.getAttribute('name');
+    if (name) return `${element.tagName.toLowerCase()}[name="${name}"]`;
+    return element.tagName.toLowerCase();
+  };
   document.addEventListener('click', (event) => {
     const element = event.target instanceof Element ? event.target.closest('button,a,input,select,textarea,[role=button]') : null;
     if (!element) return;
-    const type = element instanceof HTMLInputElement ? element.type : '';
-    const sensitive = /password|token|secret|key|email/i.test(`${type} ${element.getAttribute('name') ?? ''}`);
+    const sensitive = isSensitive(element);
     const value = 'value' in element && !sensitive ? String(element.value ?? '') : undefined;
-    chrome.runtime.sendMessage({ type: 'lydian-event', event: { type: 'click', tag: element.tagName, label: element.getAttribute('aria-label') ?? element.textContent?.trim().slice(0, 120), value } });
+    chrome.runtime.sendMessage({
+      type: 'lydian-event',
+      event: { type: 'click', tag: element.tagName, label: labelFor(element), selector: selectorFor(element), value },
+    });
+  }, true);
+  document.addEventListener('change', (event) => {
+    const element = event.target instanceof Element ? event.target.closest('input,select,textarea') : null;
+    if (!element || isSensitive(element)) return;
+    chrome.runtime.sendMessage({
+      type: 'lydian-event',
+      event: { type: 'change', tag: element.tagName, label: labelFor(element), selector: selectorFor(element), value: String(element.value ?? '') },
+    });
   }, true);
 }

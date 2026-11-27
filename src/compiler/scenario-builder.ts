@@ -4,7 +4,7 @@ export interface CompilerManifest { actors: string[]; targets: string[] }
 export interface ScenarioStep { keyword: 'Given' | 'When' | 'Then'; text: string; lowConfidence?: boolean; target?: string; at?: number }
 export interface Scenario { name: string; steps: ScenarioStep[]; lowConfidence: boolean }
 export interface BuildResult { scenario: Scenario; questions: Array<{ question: string; step: number }>; feature: string }
-export interface RecordedEvent { at?: number; type: string; url?: string; note?: string; label?: string; value?: string }
+export interface RecordedEvent { at?: number; type: string; url?: string; note?: string; label?: string; selector?: string; value?: string; tag?: string }
 
 function hasWord(text: string, words: string[]): boolean {
   return words.some((word) => new RegExp(`\\b${word}\\b`, 'i').test(text));
@@ -14,11 +14,22 @@ function splitLines(input: string): string[] {
   return input.split(/\r?\n+/).map((line) => line.trim()).filter(Boolean);
 }
 
+function eventToStepText(event: RecordedEvent): string | undefined {
+  if (event.type === 'recording-start' && event.url) return `navigate to ${event.url}`;
+  if (event.type === 'change') {
+    const target = event.label || event.selector || event.tag || 'field';
+    return `enter "${event.value ?? ''}" into ${target}`;
+  }
+  if (event.type === 'click') {
+    const target = event.label || event.selector || event.tag || '';
+    return target ? `click the ${target}` : undefined;
+  }
+  return undefined;
+}
+
 export function buildScenario(input: string, manifest: CompilerManifest, recordedEvents: RecordedEvent[] = []): BuildResult {
   const lines = splitLines(input);
-  const eventTexts = recordedEvents
-    .filter((event) => event.type === 'click' && event.label)
-    .map((event) => `click the ${event.label!}`);
+  const eventTexts = recordedEvents.map(eventToStepText).filter((item): item is string => Boolean(item));
   const rawSteps = lines.length ? lines : (eventTexts.length ? eventTexts : ['']);
   const questions: Array<{ question: string; step: number }> = [];
   const steps: ScenarioStep[] = rawSteps.map((raw, index) => {

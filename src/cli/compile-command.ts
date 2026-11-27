@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadManifest } from '../core/manifest.js';
 import { buildScenario, emitScenarioJson, type RecordedEvent } from '../compiler/scenario-builder.js';
@@ -24,18 +24,34 @@ export async function compileAudio(manifestPath: string, audioPath: string, outp
   return compileContent(manifestPath, transcription.text, output);
 }
 
-export async function compileRecording(manifestPath: string, archivePath: string, output: string, language: 'fa' | 'en' = 'fa'): Promise<3 | 0> {
+async function loadArchiveEntries(archivePath: string): Promise<{ eventsBytes?: Uint8Array; audio?: Uint8Array }> {
+  const info = await stat(archivePath);
+  if (info.isDirectory()) {
+    const eventsBytes = await readFile(join(archivePath, 'events.json')).catch(() => undefined);
+    const audio = await readFile(join(archivePath, 'audio.webm')).catch(() => undefined);
+    return { ...(eventsBytes ? { eventsBytes } : {}), ...(audio ? { audio } : {}) };
+  }
   const archive = unzipSync(await readFile(archivePath));
   const eventsBytes = findEntry(archive, 'events.json');
+  const audio = findEntry(archive, 'audio.webm');
+  return { ...(eventsBytes ? { eventsBytes } : {}), ...(audio ? { audio } : {}) };
+}
+
+export async function compileRecording(manifestPath: string, archivePath: string, output: string, language: 'fa' | 'en' = 'fa'): Promise<3 | 0> {
+  const { eventsBytes, audio } = await loadArchiveEntries(archivePath);
   const events = eventsBytes
     ? JSON.parse(strFromU8(eventsBytes)) as { transcript?: string; description?: string; events?: RecordedEvent[] }
     : {};
-  const audio = findEntry(archive, 'audio.webm');
   const recordedEvents = Array.isArray(events.events) ? events.events : [];
   const note = recordedEvents.find((event) => typeof event.note === 'string' && event.note.trim())?.note?.trim();
-  const transcript = audio && audio.byteLength > 0
-    ? (await transcribeAudio(audio, new FfmpegAudioConverter(), new WhisperHttpInference(), language)).text
-    : events.transcript ?? events.description ?? note ?? '';
+  let transcript = events.transcript ?? events.description ?? note ?? '';
+  if (audio && audio.byteLength > 0 && !transcript) {
+    try {
+      transcript = (await transcribeAudio(audio, new FfmpegAudioConverter(), new WhisperHttpInference(), language)).text;
+    } catch {
+      /* Fall back to recorded DOM events when local whisper-server is offline. */
+    }
+  }
   return compileContent(manifestPath, transcript, output, recordedEvents);
 }
 
