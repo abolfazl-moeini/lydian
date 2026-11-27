@@ -1,15 +1,32 @@
 <!doctype html>
 <html lang="en">
-  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lydian recorder</title></head>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Lydian recorder</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 12px; }
+      main { display: flex; flex-direction: column; gap: 10px; }
+      h1 { font-size: 18px; margin: 0; }
+      label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+      input, textarea { width: 100%; box-sizing: border-box; padding: 6px; font: inherit; }
+      .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+      button { padding: 6px 10px; font: inherit; cursor: pointer; }
+      #state, #message { margin: 0; font-size: 13px; }
+    </style>
+  </head>
   <body>
     <main>
       <h1>Lydian recorder</h1>
       <p id="state">Stopped</p>
       <label>Local ingest URL <input id="ingest" value="http://127.0.0.1:8765/api/ingest"></label>
       <label>Note <textarea id="note" rows="3"></textarea></label>
-      <button id="start">Start manual recording</button>
-      <button id="stop" disabled>Stop and package</button>
-      <button id="upload" disabled>Send to local Lydian</button>
+      <div class="actions">
+        <button id="start">Start manual recording</button>
+        <button id="stop" disabled>Stop and package</button>
+        <button id="upload" disabled>Send to local Lydian</button>
+        <button id="mic" type="button">Allow microphone</button>
+      </div>
       <p id="message" role="status"></p>
     </main>
     <script type="module" src="dist/sidepanel.js"></script>

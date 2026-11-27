@@ -3,7 +3,7 @@
   "name": "Lydian Local Session Recorder",
   "version": "0.1.0",
   "description": "Manual, local-only browser recording for Lydian E2E scenarios.",
-  "permissions": ["activeTab", "debugger", "sidePanel", "scripting", "storage", "tabs"],
+  "permissions": ["activeTab", "debugger", "offscreen", "sidePanel", "scripting", "storage", "tabs"],
   "host_permissions": ["http://127.0.0.1/*"],
   "background": { "service_worker": "dist/background.js", "type": "module" },
   "action": { "default_title": "Open Lydian recorder" },

@@ -12,7 +12,7 @@
     "lint": "eslint .",
     "lydian": "tsx bin/lydian.ts",
     "sandbox": "tsx bin/sandbox-web.ts",
-    "build:recorder": "esbuild recorder-extension/src/background.js recorder-extension/src/sidepanel.js --bundle --format=esm --outdir=recorder-extension/dist",
+    "build:recorder": "esbuild recorder-extension/src/background.js recorder-extension/src/sidepanel.js recorder-extension/src/permissions.js recorder-extension/src/offscreen.js --bundle --format=esm --outdir=recorder-extension/dist",
     "test:live": "vitest run tests/live"
   },
   "dependencies": {

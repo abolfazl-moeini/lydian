@@ -3,6 +3,7 @@ dist/
 recorder-extension/dist/
 coverage/
 evidence/
+recorder-ingest/
 .env
 .env.*
 *.env
