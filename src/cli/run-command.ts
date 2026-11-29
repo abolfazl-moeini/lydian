@@ -3,13 +3,13 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import { loadManifest } from '../core/manifest.js';
+import { loadManifest, type AppManifest } from '../core/manifest.js';
 import { EvidenceBundler } from '../evidence/bundler.js';
 import { RUN_STATUSES, RunSummarySchema, defectFingerprint, type RunStatus } from '../core/status.js';
 import { reconfirmFailures } from '../core/reconfirm.js';
 import { executeAttempt, type ScenarioExecutor } from './attempt.js';
 import type { RunStatusFile } from '../core/run-status-file.js';
-import { parseAsfReport } from '../integrations/asf-report.js';
+import { parseAsfReport, type AsfReport } from '../integrations/asf-report.js';
 
 const exec = promisify(execFile);
 export type { ScenarioExecutor };
@@ -19,7 +19,7 @@ export interface RunResult {
   runId: string;
   output: string;
   statusFile?: RunStatusFile;
-  runtimeReport?: Record<string, unknown>;
+  runtimeReport?: AsfReport;
 }
 
 export function normalizeForFingerprint(text: string): string {
@@ -38,31 +38,31 @@ export async function runScenario(
   executor?: ScenarioExecutor,
   reconfirm = false,
 ): Promise<RunResult> {
-  const manifest = await loadManifest(manifestPath);
   const runId = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '').replace('T', '-')}-${randomUUID().slice(0, 4)}`;
   const correlationId = `e2e-${randomUUID()}`;
   const evidenceDir = resolve(out, runId);
   const reportPath = join(evidenceDir, 'browser-report.json');
-  const webTarget = Object.values(manifest.targets).find((item) => item.type === 'web');
-  const baseUrl = webTarget?.type === 'web' ? webTarget.base_url : undefined;
   const bundle = new EvidenceBundler(out, runId);
   await mkdir(join(evidenceDir, 'steps'), { recursive: true });
   const startedAt = new Date().toISOString();
   await bundle.appendTelemetry({ run_id: runId, event: 'phase_start', step_id: 'run', status: 'not_attempted' });
+
+  let manifest: AppManifest;
+  try {
+    manifest = await loadManifest(manifestPath);
+  } catch (error) {
+    return blockedRun(bundle, runId, correlationId, startedAt, featurePath, `Invalid manifest: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const webTarget = Object.values(manifest.targets).find((item) => item.type === 'web');
+  const baseUrl = webTarget?.type === 'web' ? webTarget.base_url : undefined;
   const heartbeat = setInterval(() => {
     void bundle.appendTelemetry({ run_id: runId, event: 'heartbeat', step_id: 'run', status: 'not_attempted' });
   }, 15_000);
   heartbeat.unref();
 
-  const defaultExecutor: ScenarioExecutor = async (feature) => {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    env.NODE_OPTIONS = [env.NODE_OPTIONS, '--import tsx'].filter(Boolean).join(' ');
-    await exec('node_modules/.bin/cucumber-js', [resolve(feature)], { env });
-  };
-
   const execute = async (
     attemptNum: 1 | 2,
-  ): Promise<{ status: RunStatus; output: string; runtimeReport?: Record<string, unknown>; statusFile?: RunStatusFile }> => {
+  ): Promise<{ status: RunStatus; output: string; runtimeReport?: AsfReport; statusFile?: RunStatusFile }> => {
     await rm(reportPath, { force: true });
     try {
       const source = await readFile(resolve(featurePath), 'utf8');
@@ -79,7 +79,7 @@ export async function runScenario(
     process.env.LYDIAN_CORRELATION_ID = correlationId;
     let attemptResult;
     try {
-      attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor ?? defaultExecutor);
+      attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor);
     } finally {
       if (prevReport === undefined) delete process.env.LYDIAN_RUNTIME_REPORT;
       else process.env.LYDIAN_RUNTIME_REPORT = prevReport;
@@ -103,17 +103,20 @@ export async function runScenario(
         };
       }
     }
-    let runtimeReport: Record<string, unknown> | undefined;
+    let runtimeReport: AsfReport | undefined;
     if (hasReportFile) {
       try {
-        const parsed = parseAsfReport(rawReport);
-        runtimeReport = parsed as unknown as Record<string, unknown>;
+        runtimeReport = parseAsfReport(rawReport);
       } catch {
-        return {
-          status: 'coverage_gap',
-          output: attemptResult.output,
-          ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}),
-        };
+        // A malformed report can only invalidate a pass; an existing failure must not be
+        // reclassified as an environment gap.
+        if (attemptResult.status === 'passed' || attemptResult.status === 'not_attempted') {
+          return {
+            status: 'coverage_gap',
+            output: attemptResult.output,
+            ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}),
+          };
+        }
       }
     }
     return { status: attemptResult.status, output: attemptResult.output, ...(runtimeReport ? { runtimeReport } : {}), ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}) };
@@ -121,7 +124,7 @@ export async function runScenario(
 
   let status: RunStatus;
   let output: string;
-  let runtimeReport: Record<string, unknown> | undefined;
+  let runtimeReport: AsfReport | undefined;
   let statusFile: RunStatusFile | undefined;
   let fingerprint: string | undefined;
   try {
@@ -178,6 +181,34 @@ export async function runScenario(
     ...(statusFile ? { statusFile } : {}),
     ...(runtimeReport ? { runtimeReport } : {}),
   };
+}
+
+async function blockedRun(
+  bundle: EvidenceBundler,
+  runId: string,
+  correlationId: string,
+  startedAt: string,
+  featureFile: string,
+  output: string,
+): Promise<RunResult> {
+  const status: RunStatus = 'blocked';
+  const counts = Object.fromEntries(RUN_STATUSES.map((item) => [item, item === status ? 1 : 0]));
+  const summary = {
+    run_id: runId,
+    mode: 'spec',
+    status,
+    correlation_id: correlationId,
+    feature_file: featureFile,
+    started_at: startedAt,
+    finished_at: new Date().toISOString(),
+    counts,
+    defects: [],
+  };
+  RunSummarySchema.parse(summary);
+  await bundle.writeJson('summary.json', summary);
+  if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
+  await bundle.appendTelemetry({ run_id: runId, event: 'run_end', step_id: '', status });
+  return { exitCode: 2, status, runId, output };
 }
 
 async function executeReset(hook: string, baseUrl?: string): Promise<void> {

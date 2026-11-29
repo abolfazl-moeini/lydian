@@ -6,8 +6,9 @@ import { BlockedError, CoverageGapError, OfficialStatusError } from '../core/err
 
 Given('{word} is using web target {string}', async function (this: LydianWorld, actor: string, target: string) {
   await this.step(async () => {
-    this.requireActor(actor, target);
+    // An unknown target is a coverage gap; an unauthorized (but known) target is a block.
     const manifestTarget = this.manifestTarget(target);
+    this.requireActor(actor, target);
     if (manifestTarget.type !== 'web') {
       throw new CoverageGapError(`Target ${target} is type ${manifestTarget.type}, not web`);
     }
@@ -36,7 +37,7 @@ Given('{word} is using web target {string}', async function (this: LydianWorld, 
 When('{word} creates item {string} through the UI', async function (this: LydianWorld, actor: string, title: string) {
   await this.step(async () => {
     const target = this.activeTarget(actor);
-    const handle = this.context.getSession(actor, target);
+    const handle = this.session(actor, target);
     const adapter = this.adapter(target);
     await adapter.perform(handle, { type: 'fill', selector: '#title', value: title });
     const result = await adapter.perform(handle, { type: 'click', name: 'Create' });
@@ -47,7 +48,7 @@ When('{word} creates item {string} through the UI', async function (this: Lydian
 When('{word} approves the first item through the UI', async function (this: LydianWorld, actor: string) {
   await this.step(async () => {
     const target = this.activeTarget(actor);
-    const handle = this.context.getSession(actor, target);
+    const handle = this.session(actor, target);
     const adapter = this.adapter(target);
     await adapter.perform(handle, { type: 'reload' });
     const result = await adapter.perform(handle, { type: 'click', name: 'Approve selected' });
@@ -61,8 +62,8 @@ Then('{word} proves item {string} after reload at API path {string} and in {word
     const secondaryTarget = this.activeTarget(otherActor);
     const adapter = this.adapter(primaryTarget);
     const secondaryAdapter = this.adapter(secondaryTarget);
-    const primary = this.context.getSession(actor, primaryTarget);
-    const secondary = this.context.getSession(otherActor, secondaryTarget);
+    const primary = this.session(actor, primaryTarget);
+    const secondary = this.session(otherActor, secondaryTarget);
     await adapter.perform(primary, { type: 'reload' });
     const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
     const primaryEvidence = await adapter.collectEvidence(primary, 'proof');
@@ -83,8 +84,8 @@ Then('{word} is denied approval for item {string} and {word} still sees it pendi
     const secondaryTarget = this.activeTarget(otherActor);
     const adapter = this.adapter(primaryTarget);
     const secondaryAdapter = this.adapter(secondaryTarget);
-    const primary = this.context.getSession(actor, primaryTarget);
-    const secondary = this.context.getSession(otherActor, secondaryTarget);
+    const primary = this.session(actor, primaryTarget);
+    const secondary = this.session(otherActor, secondaryTarget);
     await adapter.perform(primary, { type: 'reload' });
     const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
     const evidence = await adapter.collectEvidence(primary, 'denied-approval');
@@ -106,8 +107,8 @@ Then('{word} proves no blank item was created after reload and in {word} session
     const secondaryTarget = this.activeTarget(otherActor);
     const adapter = this.adapter(primaryTarget);
     const secondaryAdapter = this.adapter(secondaryTarget);
-    const primary = this.context.getSession(actor, primaryTarget);
-    const secondary = this.context.getSession(otherActor, secondaryTarget);
+    const primary = this.session(actor, primaryTarget);
+    const secondary = this.session(otherActor, secondaryTarget);
     await adapter.perform(primary, { type: 'reload' });
     const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: '[]' })).includes('[]');
     const evidence = await adapter.collectEvidence(primary, 'empty-validation');

@@ -17,11 +17,14 @@ export const AsfReportSchema = z
       }
       return true;
     },
-    { message: 'A passing ASF report requires non-empty routes/visited and no errors' },
+    { message: 'A passing ASF report requires visited routes and no errors or runtime-log evidence' },
   );
 
 export type AsfReport = z.infer<typeof AsfReportSchema>;
 
 export function parseAsfReport(value: unknown): AsfReport {
-  return AsfReportSchema.parse(value);
+  const result = AsfReportSchema.safeParse(value);
+  if (result.success) return result.data;
+  const detail = result.error.issues.map((issue) => issue.message).join('; ');
+  throw new Error(`Invalid ASF report: ${detail}`);
 }

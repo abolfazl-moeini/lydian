@@ -63,16 +63,8 @@ export async function executeAttempt(
     } else {
       const env: NodeJS.ProcessEnv = { ...process.env };
       env.NODE_OPTIONS = [env.NODE_OPTIONS, '--import tsx'].filter(Boolean).join(' ');
-      try {
-        const result = await exec('node_modules/.bin/cucumber-js', [resolve(featurePath)], { env });
-        output = result.stdout;
-      } catch (error) {
-        const details = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
-        if (details.code === 'ENOENT') {
-          return { status: 'coverage_gap', output: `Missing runner: ${details.message}`, childExit: 127, attemptDir };
-        }
-        throw error;
-      }
+      const result = await exec('node_modules/.bin/cucumber-js', [resolve(featurePath)], { env });
+      output = result.stdout;
     }
   } catch (error) {
     const details = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };

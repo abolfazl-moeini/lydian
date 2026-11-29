@@ -6,7 +6,7 @@ import { aggregateStatus, type RunStatus } from '../core/status.js';
 import { BlockedError, CoverageGapError, officialStatus } from '../core/errors.js';
 import { writeRunStatusFile } from '../core/run-status-file.js';
 import { parseManifest, type AppManifest } from '../core/manifest.js';
-import type { TargetAdapter } from '../core/adapter.js';
+import type { SessionHandle, TargetAdapter } from '../core/adapter.js';
 import { createRegistry } from '../adapters/factory.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -75,8 +75,10 @@ export class LydianWorld extends World {
   }
 
   adapter(targetId: string): TargetAdapter {
+    // Manifest/config errors must keep their own status (blocked); only an unknown target is a gap.
+    const registry = this.registry();
     try {
-      return this.registry().get(targetId);
+      return registry.get(targetId);
     } catch {
       throw new CoverageGapError(`Unknown target: ${targetId}`);
     }
@@ -102,6 +104,12 @@ export class LydianWorld extends World {
     const target = this.actorTargets.get(actor);
     if (!target) throw new BlockedError(`No active target for actor ${actor}`);
     return target;
+  }
+
+  session(actor: string, targetId: string): SessionHandle {
+    // Re-check authorization on every access, not only at session creation.
+    this.requireActor(actor, targetId);
+    return this.context.getSession(actor, targetId);
   }
 
   async captureAndClose(): Promise<void> {
