@@ -7,10 +7,18 @@ import { loadManifest } from '../core/manifest.js';
 import { EvidenceBundler } from '../evidence/bundler.js';
 import { RUN_STATUSES, defectFingerprint, type RunStatus } from '../core/status.js';
 import { reconfirmFailures } from '../core/reconfirm.js';
+import { executeAttempt, type ScenarioExecutor } from './attempt.js';
+import type { RunStatusFile } from '../core/run-status-file.js';
 
 const exec = promisify(execFile);
-export type ScenarioExecutor = (feature: string, reportPath?: string) => Promise<void>;
-export interface RunResult { exitCode: 0 | 1 | 2; status: RunStatus; runId: string; output: string }
+export type { ScenarioExecutor };
+export interface RunResult {
+  exitCode: 0 | 1 | 2;
+  status: RunStatus;
+  runId: string;
+  output: string;
+  statusFile?: RunStatusFile;
+}
 
 export function normalizeForFingerprint(text: string): string {
   return text
@@ -21,7 +29,13 @@ export function normalizeForFingerprint(text: string): string {
     .trim();
 }
 
-export async function runScenario(manifestPath: string, featurePath: string, out = 'evidence', executor?: ScenarioExecutor, reconfirm = false): Promise<RunResult> {
+export async function runScenario(
+  manifestPath: string,
+  featurePath: string,
+  out = 'evidence',
+  executor?: ScenarioExecutor,
+  reconfirm = false,
+): Promise<RunResult> {
   const manifest = await loadManifest(manifestPath);
   const runId = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '').replace('T', '-')}-${randomUUID().slice(0, 4)}`;
   const correlationId = `e2e-${randomUUID()}`;
@@ -38,49 +52,87 @@ export async function runScenario(manifestPath: string, featurePath: string, out
   }, 15_000);
   heartbeat.unref();
 
-  const execute = async (): Promise<{ status: RunStatus; output: string; runtimeReport?: Record<string, unknown> }> => {
+  const defaultExecutor: ScenarioExecutor = async (feature) => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    env.NODE_OPTIONS = [env.NODE_OPTIONS, '--import tsx'].filter(Boolean).join(' ');
+    await exec('node_modules/.bin/cucumber-js', [resolve(feature)], { env });
+  };
+
+  const execute = async (
+    attemptNum: 1 | 2,
+  ): Promise<{ status: RunStatus; output: string; runtimeReport?: Record<string, unknown>; statusFile?: RunStatusFile }> => {
     await rm(reportPath, { force: true });
-    let execStatus: RunStatus = 'passed';
-    let execOutput = '';
     try {
       const source = await readFile(resolve(featurePath), 'utf8');
       if (/@low-confidence\b/.test(source)) return { status: 'blocked', output: 'Scenario is blocked until its low-confidence questions are answered' };
-      if (executor) {
-        await executor(resolve(featurePath), reportPath);
-      } else {
-        const env: NodeJS.ProcessEnv = { ...process.env };
-        env.NODE_OPTIONS = [env.NODE_OPTIONS, '--import tsx'].filter(Boolean).join(' ');
-        env.LYDIAN_RUNTIME_REPORT = reportPath;
-        env.LYDIAN_EVIDENCE_DIR = evidenceDir;
-        env.LYDIAN_CORRELATION_ID = correlationId;
-        if (baseUrl) env.LYDIAN_WEB_URL = baseUrl;
-        const result = await exec('node_modules/.bin/cucumber-js', [resolve(featurePath)], { env });
-        execOutput = result.stdout;
-      }
     } catch (error) {
-      const details = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
-      const blocked = details.code === 'ENOENT' || /LYDIAN_BLOCKED|\bblocked\b/i.test(details.message);
-      execStatus = blocked ? 'blocked' : 'failed';
-      execOutput = [details.stdout, details.stderr, details.message].filter(Boolean).join('\n');
+      return { status: 'blocked', output: `Missing feature: ${error instanceof Error ? error.message : String(error)}` };
     }
+
+    const prevReport = process.env.LYDIAN_RUNTIME_REPORT;
+    const prevEvidence = process.env.LYDIAN_EVIDENCE_DIR;
+    const prevCorrelation = process.env.LYDIAN_CORRELATION_ID;
+    const prevWeb = process.env.LYDIAN_WEB_URL;
+    process.env.LYDIAN_RUNTIME_REPORT = reportPath;
+    process.env.LYDIAN_EVIDENCE_DIR = evidenceDir;
+    process.env.LYDIAN_CORRELATION_ID = correlationId;
+    if (baseUrl) process.env.LYDIAN_WEB_URL = baseUrl;
+    let attemptResult;
+    try {
+      attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor ?? defaultExecutor);
+    } finally {
+      if (prevReport === undefined) delete process.env.LYDIAN_RUNTIME_REPORT;
+      else process.env.LYDIAN_RUNTIME_REPORT = prevReport;
+      if (prevEvidence === undefined) delete process.env.LYDIAN_EVIDENCE_DIR;
+      else process.env.LYDIAN_EVIDENCE_DIR = prevEvidence;
+      if (prevCorrelation === undefined) delete process.env.LYDIAN_CORRELATION_ID;
+      else process.env.LYDIAN_CORRELATION_ID = prevCorrelation;
+      if (prevWeb === undefined) delete process.env.LYDIAN_WEB_URL;
+      else process.env.LYDIAN_WEB_URL = prevWeb;
+    }
+
     let runtimeReport: Record<string, unknown> | undefined;
-    try { runtimeReport = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, unknown>; }
-    catch { if (execStatus === 'passed') execStatus = 'coverage_gap'; }
-    if (runtimeReport && (runtimeReport.passed !== true || !Array.isArray(runtimeReport.visited) || !Array.isArray(runtimeReport.errors) || !Array.isArray(runtimeReport.runtime_log_evidence))) {
-      if (execStatus === 'passed') execStatus = 'failed';
+    try {
+      runtimeReport = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      if (attemptResult.status === 'passed' || attemptResult.status === 'not_attempted') {
+        return {
+          status: 'coverage_gap',
+          output: attemptResult.output,
+          ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}),
+        };
+      }
     }
-    return { status: execStatus, output: execOutput, ...(runtimeReport ? { runtimeReport } : {}) };
+    if (
+      runtimeReport &&
+      (runtimeReport.passed !== true ||
+        !Array.isArray(runtimeReport.visited) ||
+        !Array.isArray(runtimeReport.errors) ||
+        !Array.isArray(runtimeReport.runtime_log_evidence))
+    ) {
+      if (attemptResult.status === 'passed') {
+        return {
+          status: 'failed',
+          output: attemptResult.output,
+          runtimeReport,
+          ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}),
+        };
+      }
+    }
+    return { status: attemptResult.status, output: attemptResult.output, ...(runtimeReport ? { runtimeReport } : {}), ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}) };
   };
 
   let status: RunStatus;
   let output: string;
   let runtimeReport: Record<string, unknown> | undefined;
+  let statusFile: RunStatusFile | undefined;
   let fingerprint: string | undefined;
   try {
-    const attempt = await execute();
+    const attempt = await execute(1);
     status = attempt.status;
     output = attempt.output;
     runtimeReport = attempt.runtimeReport;
+    statusFile = attempt.statusFile;
     if (status === 'failed') {
       fingerprint = defectFingerprint({ feature: featurePath, output: normalizeForFingerprint(output), report: runtimeReport ?? null });
     }
@@ -90,8 +142,9 @@ export async function runScenario(manifestPath: string, featurePath: string, out
           fingerprint,
           () => executeReset(manifest.reset_hook, baseUrl),
           async () => {
-            const confirmation = await execute();
+            const confirmation = await execute(2);
             runtimeReport = confirmation.runtimeReport ?? runtimeReport;
+            statusFile = confirmation.statusFile ?? statusFile;
             if (confirmation.status === 'passed') return 'passed';
             if (confirmation.status !== 'failed') throw new Error(`Reconfirmation ended with ${confirmation.status}`);
             return defectFingerprint({ feature: featurePath, output: normalizeForFingerprint(confirmation.output), report: confirmation.runtimeReport ?? null });
@@ -110,15 +163,22 @@ export async function runScenario(manifestPath: string, featurePath: string, out
 
   const finishedAt = new Date().toISOString();
   const counts = Object.fromEntries(RUN_STATUSES.map((item) => [item, item === status ? 1 : 0]));
-  const defects = (status === 'confirmed_defect' || status === 'failed') && fingerprint
-    ? [{ feature_file: featurePath, status, fingerprint }]
-    : [];
+  const defects =
+    (status === 'confirmed_defect' || status === 'failed') && fingerprint
+      ? [{ feature_file: featurePath, status, fingerprint }]
+      : [];
   const summary = { run_id: runId, mode: 'spec', status, correlation_id: correlationId, feature_file: featurePath, started_at: startedAt, finished_at: finishedAt, counts, defects };
   await bundle.writeJson('summary.json', summary);
   if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
   if (runtimeReport) await bundle.writeJson('verify-report.json', runtimeReport);
   await bundle.appendTelemetry({ run_id: runId, event: 'run_end', step_id: '', status });
-  return { exitCode: status === 'passed' ? 0 : status === 'failed' || status === 'confirmed_defect' ? 1 : 2, status, runId, output };
+  return {
+    exitCode: status === 'passed' ? 0 : status === 'failed' || status === 'confirmed_defect' ? 1 : 2,
+    status,
+    runId,
+    output,
+    ...(statusFile ? { statusFile } : {}),
+  };
 }
 
 async function executeReset(hook: string, baseUrl?: string): Promise<void> {

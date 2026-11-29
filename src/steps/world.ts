@@ -1,6 +1,9 @@
 import { World, setWorldConstructor } from '@cucumber/cucumber';
 import { SharedTestContext } from '../core/context.js';
 import { ProofGate } from '../core/proof-gate.js';
+import { aggregateStatus, type RunStatus } from '../core/status.js';
+import { officialStatus } from '../core/errors.js';
+import { writeRunStatusFile } from '../core/run-status-file.js';
 import type { TargetAdapter } from '../core/adapter.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { WebPlaywrightAdapter } from '../adapters/web-playwright.js';
@@ -17,8 +20,30 @@ export class LydianWorld extends World {
   readonly visited = new Set<string>();
   readonly errors: string[] = [];
   readonly assertions: Array<{ actor: string; stepId: string; layers: Record<string, boolean> }> = [];
+  readonly failures: Array<{ status: RunStatus; message: string }> = [];
   proofsRun = 0;
   readonly webUrl = process.env.LYDIAN_WEB_URL ?? '';
+
+  async step<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (error) {
+      const status = officialStatus(error);
+      this.failures.push({ status, message: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+  }
+
+  async writeStatusFile(): Promise<void> {
+    const statusPath = process.env.LYDIAN_STATUS_PATH;
+    if (!statusPath) return;
+    let status = aggregateStatus(this.failures.map((f) => f.status));
+    if (status === 'passed' && this.proofsRun === 0) {
+      status = 'coverage_gap';
+      this.failures.push({ status, message: 'No proofs were executed' });
+    }
+    await writeRunStatusFile(statusPath, { status, steps: [] });
+  }
 
   adapter(targetId: string): TargetAdapter {
     try { return this.registry.get(targetId); }

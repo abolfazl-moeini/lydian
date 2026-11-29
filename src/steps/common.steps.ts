@@ -2,103 +2,122 @@ import { After, Given, Then, When } from '@cucumber/cucumber';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LydianWorld } from './world.js';
+import { OfficialStatusError } from '../core/errors.js';
 
 Given('{word} is using web target {string}', async function (this: LydianWorld, actor: string, target: string) {
-  if (!this.webUrl) throw new Error('LYDIAN_WEB_URL must point to the target application');
-  const adapter = this.adapter(target);
-  const handle = await adapter.startSession(actor, { targetId: target, options: { baseUrl: this.webUrl } });
-  this.context.setSession(actor, target, handle);
-  this.actorTargets.set(actor, target);
-  this.handles.set(`${actor}:${target}`, handle.id);
-  await adapter.navigate(handle, '/');
-  await adapter.perform(handle, { type: 'select', selector: '#role', value: actor });
-  await adapter.perform(handle, { type: 'click', name: 'Sign in' });
-  if (process.env.LYDIAN_EVIDENCE_DIR) {
-    const evidence = await adapter.collectEvidence(handle, `${actor}-before`);
-    const directory = join(process.env.LYDIAN_EVIDENCE_DIR, 'steps', `${actor}-workflow`);
-    await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, 'before.png'), evidence.screenshot as Uint8Array, { mode: 0o600 });
-  }
+  await this.step(async () => {
+    if (!this.webUrl) throw new OfficialStatusError('blocked', 'LYDIAN_WEB_URL must point to the target application');
+    const adapter = this.adapter(target);
+    const handle = await adapter.startSession(actor, { targetId: target, options: { baseUrl: this.webUrl } });
+    this.context.setSession(actor, target, handle);
+    this.actorTargets.set(actor, target);
+    this.handles.set(`${actor}:${target}`, handle.id);
+    await adapter.navigate(handle, '/');
+    await adapter.perform(handle, { type: 'select', selector: '#role', value: actor });
+    await adapter.perform(handle, { type: 'click', name: 'Sign in' });
+    if (process.env.LYDIAN_EVIDENCE_DIR) {
+      const evidence = await adapter.collectEvidence(handle, `${actor}-before`);
+      const directory = join(process.env.LYDIAN_EVIDENCE_DIR, 'steps', `${actor}-workflow`);
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, 'before.png'), evidence.screenshot as Uint8Array, { mode: 0o600 });
+    }
+  });
 });
 
 When('{word} creates item {string} through the UI', async function (this: LydianWorld, actor: string, title: string) {
-  const target = this.activeTarget(actor);
-  const handle = this.context.getSession(actor, target);
-  const adapter = this.adapter(target);
-  await adapter.perform(handle, { type: 'fill', selector: '#title', value: title });
-  const result = await adapter.perform(handle, { type: 'click', name: 'Create' });
-  if (result.status !== 'passed') throw new Error(`UI action failed: ${String(result.value)}`);
+  await this.step(async () => {
+    const target = this.activeTarget(actor);
+    const handle = this.context.getSession(actor, target);
+    const adapter = this.adapter(target);
+    await adapter.perform(handle, { type: 'fill', selector: '#title', value: title });
+    const result = await adapter.perform(handle, { type: 'click', name: 'Create' });
+    if (result.status !== 'passed') throw new OfficialStatusError(result.status, `UI action failed: ${String(result.value)}`);
+  });
 });
 
 When('{word} approves the first item through the UI', async function (this: LydianWorld, actor: string) {
-  const target = this.activeTarget(actor);
-  const handle = this.context.getSession(actor, target);
-  const adapter = this.adapter(target);
-  await adapter.perform(handle, { type: 'reload' });
-  const result = await adapter.perform(handle, { type: 'click', name: 'Approve selected' });
-  if (result.status !== 'passed') throw new Error(`Approval action failed: ${String(result.value)}`);
+  await this.step(async () => {
+    const target = this.activeTarget(actor);
+    const handle = this.context.getSession(actor, target);
+    const adapter = this.adapter(target);
+    await adapter.perform(handle, { type: 'reload' });
+    const result = await adapter.perform(handle, { type: 'click', name: 'Approve selected' });
+    if (result.status !== 'passed') throw new OfficialStatusError(result.status, `Approval action failed: ${String(result.value)}`);
+  });
 });
 
 Then('{word} proves item {string} after reload at API path {string} and in {word} session', async function (this: LydianWorld, actor: string, item: string, apiPath: string, otherActor: string) {
-  const primaryTarget = this.activeTarget(actor);
-  const secondaryTarget = this.activeTarget(otherActor);
-  const adapter = this.adapter(primaryTarget);
-  const secondaryAdapter = this.adapter(secondaryTarget);
-  const primary = this.context.getSession(actor, primaryTarget);
-  const secondary = this.context.getSession(otherActor, secondaryTarget);
-  await adapter.perform(primary, { type: 'reload' });
-  const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
-  const primaryEvidence = await adapter.collectEvidence(primary, 'proof');
-  const networkClean = (primaryEvidence.network as Array<{ status: number }>).every((response) => response.status < 400) && (primaryEvidence.console as string[]).length === 0;
-  const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: apiPath, expected: item }) === true;
-  await secondaryAdapter.perform(secondary, { type: 'reload' });
-  const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: item })).includes(item);
-  const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
-  this.assertions.push({ actor, stepId: 'proof', layers: result.layers });
-  if (!result.passed) throw new Error(`Four-layer proof failed: ${result.failedLayers.join(', ')}`);
-  this.proofsRun += 1;
+  await this.step(async () => {
+    const primaryTarget = this.activeTarget(actor);
+    const secondaryTarget = this.activeTarget(otherActor);
+    const adapter = this.adapter(primaryTarget);
+    const secondaryAdapter = this.adapter(secondaryTarget);
+    const primary = this.context.getSession(actor, primaryTarget);
+    const secondary = this.context.getSession(otherActor, secondaryTarget);
+    await adapter.perform(primary, { type: 'reload' });
+    const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
+    const primaryEvidence = await adapter.collectEvidence(primary, 'proof');
+    const networkClean = (primaryEvidence.network as Array<{ status: number }>).every((response) => response.status < 400) && (primaryEvidence.console as string[]).length === 0;
+    const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: apiPath, expected: item }) === true;
+    await secondaryAdapter.perform(secondary, { type: 'reload' });
+    const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: item })).includes(item);
+    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
+    this.assertions.push({ actor, stepId: 'proof', layers: result.layers });
+    if (!result.passed) throw new OfficialStatusError('failed', `Four-layer proof failed: ${result.failedLayers.join(', ')}`);
+    this.proofsRun += 1;
+  });
 });
 
 Then('{word} is denied approval for item {string} and {word} still sees it pending', async function (this: LydianWorld, actor: string, item: string, otherActor: string) {
-  const primaryTarget = this.activeTarget(actor);
-  const secondaryTarget = this.activeTarget(otherActor);
-  const adapter = this.adapter(primaryTarget);
-  const secondaryAdapter = this.adapter(secondaryTarget);
-  const primary = this.context.getSession(actor, primaryTarget);
-  const secondary = this.context.getSession(otherActor, secondaryTarget);
-  await adapter.perform(primary, { type: 'reload' });
-  const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
-  const evidence = await adapter.collectEvidence(primary, 'denied-approval');
-  const failures = evidence.network as Array<{ status: number }>;
-  const networkClean = failures.some((response) => response.status === 403) && failures.every((response) => response.status < 400 || response.status === 403) && (evidence.console as string[]).length === 0;
-  const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: '/api/items?status=pending', expected: item }) === true;
-  await secondaryAdapter.perform(secondary, { type: 'reload' });
-  const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: item })).includes(item);
-  const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
-  this.assertions.push({ actor, stepId: 'denied-approval', layers: result.layers });
-  if (!result.passed) throw new Error(`Unauthorized approval proof failed: ${result.failedLayers.join(', ')}`);
-  this.proofsRun += 1;
+  await this.step(async () => {
+    const primaryTarget = this.activeTarget(actor);
+    const secondaryTarget = this.activeTarget(otherActor);
+    const adapter = this.adapter(primaryTarget);
+    const secondaryAdapter = this.adapter(secondaryTarget);
+    const primary = this.context.getSession(actor, primaryTarget);
+    const secondary = this.context.getSession(otherActor, secondaryTarget);
+    await adapter.perform(primary, { type: 'reload' });
+    const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
+    const evidence = await adapter.collectEvidence(primary, 'denied-approval');
+    const failures = evidence.network as Array<{ status: number }>;
+    const networkClean = failures.some((response) => response.status === 403) && failures.every((response) => response.status < 400 || response.status === 403) && (evidence.console as string[]).length === 0;
+    const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: '/api/items?status=pending', expected: item }) === true;
+    await secondaryAdapter.perform(secondary, { type: 'reload' });
+    const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: item })).includes(item);
+    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
+    this.assertions.push({ actor, stepId: 'denied-approval', layers: result.layers });
+    if (!result.passed) throw new OfficialStatusError('failed', `Unauthorized approval proof failed: ${result.failedLayers.join(', ')}`);
+    this.proofsRun += 1;
+  });
 });
 
 Then('{word} proves no blank item was created after reload and in {word} session', async function (this: LydianWorld, actor: string, otherActor: string) {
-  const primaryTarget = this.activeTarget(actor);
-  const secondaryTarget = this.activeTarget(otherActor);
-  const adapter = this.adapter(primaryTarget);
-  const secondaryAdapter = this.adapter(secondaryTarget);
-  const primary = this.context.getSession(actor, primaryTarget);
-  const secondary = this.context.getSession(otherActor, secondaryTarget);
-  await adapter.perform(primary, { type: 'reload' });
-  const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: '[]' })).includes('[]');
-  const evidence = await adapter.collectEvidence(primary, 'empty-validation');
-  const responses = evidence.network as Array<{ status: number }>;
-  const networkClean = responses.some((response) => response.status === 422) && responses.every((response) => response.status < 400 || response.status === 422) && (evidence.console as string[]).length === 0;
-  const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: '/api/items?title=empty', expected: '[]' }) === true;
-  await secondaryAdapter.perform(secondary, { type: 'reload' });
-  const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: '[]' })).includes('[]');
-  const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
-  this.assertions.push({ actor, stepId: 'empty-validation', layers: result.layers });
-  if (!result.passed) throw new Error(`Empty request validation proof failed: ${result.failedLayers.join(', ')}`);
-  this.proofsRun += 1;
+  await this.step(async () => {
+    const primaryTarget = this.activeTarget(actor);
+    const secondaryTarget = this.activeTarget(otherActor);
+    const adapter = this.adapter(primaryTarget);
+    const secondaryAdapter = this.adapter(secondaryTarget);
+    const primary = this.context.getSession(actor, primaryTarget);
+    const secondary = this.context.getSession(otherActor, secondaryTarget);
+    await adapter.perform(primary, { type: 'reload' });
+    const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: '[]' })).includes('[]');
+    const evidence = await adapter.collectEvidence(primary, 'empty-validation');
+    const responses = evidence.network as Array<{ status: number }>;
+    const networkClean = responses.some((response) => response.status === 422) && responses.every((response) => response.status < 400 || response.status === 422) && (evidence.console as string[]).length === 0;
+    const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: '/api/items?title=empty', expected: '[]' }) === true;
+    await secondaryAdapter.perform(secondary, { type: 'reload' });
+    const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: '[]' })).includes('[]');
+    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
+    this.assertions.push({ actor, stepId: 'empty-validation', layers: result.layers });
+    if (!result.passed) throw new OfficialStatusError('failed', `Empty request validation proof failed: ${result.failedLayers.join(', ')}`);
+    this.proofsRun += 1;
+  });
 });
 
-After(async function (this: LydianWorld) { await this.captureAndClose(); });
+After(async function (this: LydianWorld) {
+  try {
+    await this.captureAndClose();
+  } finally {
+    await this.writeStatusFile();
+  }
+});
