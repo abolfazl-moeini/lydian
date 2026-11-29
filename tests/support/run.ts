@@ -33,10 +33,14 @@ export async function readSummary(dir: string): Promise<unknown> {
 }
 
 export async function readStatusFile(dir: string): Promise<unknown | undefined> {
-  try {
-    const raw = await readFile(join(dir, 'status.json'), 'utf8');
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return undefined;
+  const candidates = [join(dir, 'attempts', '1', 'status.json'), join(dir, 'attempts', '2', 'status.json'), join(dir, 'status.json')];
+  for (const candidate of candidates) {
+    try {
+      const raw = await readFile(candidate, 'utf8');
+      return JSON.parse(raw) as unknown;
+    } catch {
+      continue;
+    }
   }
+  return undefined;
 }
