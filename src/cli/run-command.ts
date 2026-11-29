@@ -5,10 +5,11 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { loadManifest } from '../core/manifest.js';
 import { EvidenceBundler } from '../evidence/bundler.js';
-import { RUN_STATUSES, defectFingerprint, type RunStatus } from '../core/status.js';
+import { RUN_STATUSES, RunSummarySchema, defectFingerprint, type RunStatus } from '../core/status.js';
 import { reconfirmFailures } from '../core/reconfirm.js';
 import { executeAttempt, type ScenarioExecutor } from './attempt.js';
 import type { RunStatusFile } from '../core/run-status-file.js';
+import { parseAsfReport } from '../integrations/asf-report.js';
 
 const exec = promisify(execFile);
 export type { ScenarioExecutor };
@@ -18,6 +19,7 @@ export interface RunResult {
   runId: string;
   output: string;
   statusFile?: RunStatusFile;
+  runtimeReport?: Record<string, unknown>;
 }
 
 export function normalizeForFingerprint(text: string): string {
@@ -91,9 +93,11 @@ export async function runScenario(
       else process.env.LYDIAN_WEB_URL = prevWeb;
     }
 
-    let runtimeReport: Record<string, unknown> | undefined;
+    let rawReport: unknown;
+    let hasReportFile = false;
     try {
-      runtimeReport = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, unknown>;
+      rawReport = JSON.parse(await readFile(reportPath, 'utf8')) as unknown;
+      hasReportFile = true;
     } catch {
       if (attemptResult.status === 'passed' || attemptResult.status === 'not_attempted') {
         return {
@@ -103,18 +107,15 @@ export async function runScenario(
         };
       }
     }
-    if (
-      runtimeReport &&
-      (runtimeReport.passed !== true ||
-        !Array.isArray(runtimeReport.visited) ||
-        !Array.isArray(runtimeReport.errors) ||
-        !Array.isArray(runtimeReport.runtime_log_evidence))
-    ) {
-      if (attemptResult.status === 'passed') {
+    let runtimeReport: Record<string, unknown> | undefined;
+    if (hasReportFile) {
+      try {
+        const parsed = parseAsfReport(rawReport);
+        runtimeReport = parsed as unknown as Record<string, unknown>;
+      } catch {
         return {
-          status: 'failed',
+          status: 'coverage_gap',
           output: attemptResult.output,
-          runtimeReport,
           ...(attemptResult.statusFile ? { statusFile: attemptResult.statusFile } : {}),
         };
       }
@@ -165,9 +166,10 @@ export async function runScenario(
   const counts = Object.fromEntries(RUN_STATUSES.map((item) => [item, item === status ? 1 : 0]));
   const defects =
     (status === 'confirmed_defect' || status === 'failed') && fingerprint
-      ? [{ feature_file: featurePath, status, fingerprint }]
+      ? [{ feature_file: featurePath, status, fingerprint, step: '', layer: '' }]
       : [];
   const summary = { run_id: runId, mode: 'spec', status, correlation_id: correlationId, feature_file: featurePath, started_at: startedAt, finished_at: finishedAt, counts, defects };
+  RunSummarySchema.parse(summary);
   await bundle.writeJson('summary.json', summary);
   if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
   if (runtimeReport) await bundle.writeJson('verify-report.json', runtimeReport);
@@ -178,6 +180,7 @@ export async function runScenario(
     runId,
     output,
     ...(statusFile ? { statusFile } : {}),
+    ...(runtimeReport ? { runtimeReport } : {}),
   };
 }
 
