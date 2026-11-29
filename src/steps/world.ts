@@ -1,12 +1,14 @@
 import { World, setWorldConstructor } from '@cucumber/cucumber';
+import { readFileSync } from 'node:fs';
 import { SharedTestContext } from '../core/context.js';
 import { ProofGate } from '../core/proof-gate.js';
 import { aggregateStatus, type RunStatus } from '../core/status.js';
-import { officialStatus } from '../core/errors.js';
+import { BlockedError, CoverageGapError, officialStatus } from '../core/errors.js';
 import { writeRunStatusFile } from '../core/run-status-file.js';
+import { parseManifest, type AppManifest } from '../core/manifest.js';
 import type { TargetAdapter } from '../core/adapter.js';
-import { AdapterRegistry } from '../adapters/registry.js';
-import { WebPlaywrightAdapter } from '../adapters/web-playwright.js';
+import { createRegistry } from '../adapters/factory.js';
+import type { AdapterRegistry } from '../adapters/registry.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { redactSecrets } from '../evidence/redact.js';
@@ -14,7 +16,6 @@ import { redactSecrets } from '../evidence/redact.js';
 export class LydianWorld extends World {
   readonly context = new SharedTestContext(process.env.LYDIAN_CORRELATION_ID);
   readonly proofGate = new ProofGate();
-  readonly registry = new AdapterRegistry();
   readonly actorTargets = new Map<string, string>();
   readonly handles = new Map<string, string>();
   readonly visited = new Set<string>();
@@ -22,10 +23,38 @@ export class LydianWorld extends World {
   readonly assertions: Array<{ actor: string; stepId: string; layers: Record<string, boolean> }> = [];
   readonly failures: Array<{ status: RunStatus; message: string }> = [];
   proofsRun = 0;
-  readonly webUrl = process.env.LYDIAN_WEB_URL ?? '';
+  private registryCache: AdapterRegistry | undefined;
+  private manifestCache: AppManifest | undefined;
+  private configError: string | undefined;
+
+  private manifest(): AppManifest {
+    if (this.manifestCache) return this.manifestCache;
+    const manifestPath = process.env.LYDIAN_MANIFEST;
+    if (!manifestPath) {
+      this.configError = 'LYDIAN_MANIFEST is required';
+      throw new BlockedError('LYDIAN_MANIFEST is required');
+    }
+    try {
+      const raw = readFileSync(manifestPath, 'utf8');
+      this.manifestCache = parseManifest(raw);
+      return this.manifestCache;
+    } catch (error) {
+      this.configError = error instanceof Error ? error.message : String(error);
+      throw new BlockedError(`Invalid manifest: ${this.configError}`);
+    }
+  }
+
+  private registry(): AdapterRegistry {
+    if (this.registryCache) return this.registryCache;
+    const manifest = this.manifest();
+    this.registryCache = createRegistry(manifest, { correlationId: this.context.correlationId });
+    return this.registryCache;
+  }
 
   async step<T>(fn: () => Promise<T>): Promise<T> {
     try {
+      if (this.configError) throw new BlockedError(this.configError);
+      if (!process.env.LYDIAN_MANIFEST) throw new BlockedError('LYDIAN_MANIFEST is required');
       return await fn();
     } catch (error) {
       const status = officialStatus(error);
@@ -37,7 +66,7 @@ export class LydianWorld extends World {
   async writeStatusFile(): Promise<void> {
     const statusPath = process.env.LYDIAN_STATUS_PATH;
     if (!statusPath) return;
-    let status = aggregateStatus(this.failures.map((f) => f.status));
+    let status: RunStatus = this.failures.length === 0 ? 'passed' : aggregateStatus(this.failures.map((f) => f.status));
     if (status === 'passed' && this.proofsRun === 0) {
       status = 'coverage_gap';
       this.failures.push({ status, message: 'No proofs were executed' });
@@ -46,24 +75,33 @@ export class LydianWorld extends World {
   }
 
   adapter(targetId: string): TargetAdapter {
-    try { return this.registry.get(targetId); }
-    catch {
-      const adapter = new WebPlaywrightAdapter({ correlationId: this.context.correlationId });
-      this.registry.register({
-        targetId,
-        startSession: (actorId, config) => adapter.startSession(actorId, config),
-        navigate: (handle, destination) => adapter.navigate(handle, destination),
-        perform: (handle, action) => adapter.perform(handle, action),
-        queryState: (handle, query) => adapter.queryState(handle, query),
-        collectEvidence: (handle, stepId) => adapter.collectEvidence(handle, stepId),
-        closeSession: (handle) => adapter.closeSession(handle),
-      });
-      return this.registry.get(targetId);
+    try {
+      return this.registry().get(targetId);
+    } catch {
+      throw new CoverageGapError(`Unknown target: ${targetId}`);
+    }
+  }
+
+  manifestTarget(targetId: string): AppManifest['targets'][string] {
+    const manifest = this.manifest();
+    const target = manifest.targets[targetId];
+    if (!target) throw new CoverageGapError(`Unknown target: ${targetId}`);
+    return target;
+  }
+
+  requireActor(actor: string, targetId: string): void {
+    const manifest = this.manifest();
+    const entry = manifest.actors[actor];
+    if (!entry) throw new BlockedError(`Unknown actor: ${actor}`);
+    if (!entry.allowed_targets.includes(targetId)) {
+      throw new BlockedError(`Actor ${actor} is not allowed to use target ${targetId}`);
     }
   }
 
   activeTarget(actor: string): string {
-    return this.actorTargets.get(actor) ?? 'web_portal';
+    const target = this.actorTargets.get(actor);
+    if (!target) throw new BlockedError(`No active target for actor ${actor}`);
+    return target;
   }
 
   async captureAndClose(): Promise<void> {
@@ -71,8 +109,20 @@ export class LydianWorld extends World {
     for (const key of [...this.handles.keys()]) {
       const [actor, target] = key.split(':');
       if (!actor || !target) continue;
-      const adapter = this.adapter(target);
-      const handle = this.context.getSession(actor, target);
+      let adapter: TargetAdapter;
+      try {
+        adapter = this.adapter(target);
+      } catch {
+        this.handles.delete(key);
+        continue;
+      }
+      let handle;
+      try {
+        handle = this.context.getSession(actor, target);
+      } catch {
+        this.handles.delete(key);
+        continue;
+      }
       try {
         try {
           const url = String(await adapter.queryState(handle, { type: 'url' }));

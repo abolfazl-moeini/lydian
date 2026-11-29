@@ -2,16 +2,25 @@ import { After, Given, Then, When } from '@cucumber/cucumber';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LydianWorld } from './world.js';
-import { OfficialStatusError } from '../core/errors.js';
+import { BlockedError, CoverageGapError, OfficialStatusError } from '../core/errors.js';
 
 Given('{word} is using web target {string}', async function (this: LydianWorld, actor: string, target: string) {
   await this.step(async () => {
-    if (!this.webUrl) throw new OfficialStatusError('blocked', 'LYDIAN_WEB_URL must point to the target application');
+    this.requireActor(actor, target);
+    const manifestTarget = this.manifestTarget(target);
+    if (manifestTarget.type !== 'web') {
+      throw new CoverageGapError(`Target ${target} is type ${manifestTarget.type}, not web`);
+    }
+    const key = `${actor}:${target}`;
+    if (this.handles.has(key)) {
+      throw new BlockedError(`Duplicate session for ${key}`);
+    }
     const adapter = this.adapter(target);
-    const handle = await adapter.startSession(actor, { targetId: target, options: { baseUrl: this.webUrl } });
+    const baseUrl = manifestTarget.type === 'web' ? manifestTarget.base_url : undefined;
+    const handle = await adapter.startSession(actor, { targetId: target, ...(baseUrl ? { options: { baseUrl } } : {}) });
     this.context.setSession(actor, target, handle);
     this.actorTargets.set(actor, target);
-    this.handles.set(`${actor}:${target}`, handle.id);
+    this.handles.set(key, handle.id);
     await adapter.navigate(handle, '/');
     await adapter.perform(handle, { type: 'select', selector: '#role', value: actor });
     await adapter.perform(handle, { type: 'click', name: 'Sign in' });

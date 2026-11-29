@@ -3,7 +3,7 @@ import { chromium, firefox, webkit, type Browser, type BrowserContext, type Page
 import type { ActionResult, SessionConfig, SessionHandle, StateQuery, StepAction, StepEvidence, TargetAdapter } from '../core/adapter.js';
 
 interface WebSession { context: BrowserContext; page: Page; baseUrl: string; errors: string[]; network: Array<{ url: string; status: number; method: string }> }
-interface AdapterOptions { browserType?: 'chromium' | 'firefox' | 'webkit'; launchOptions?: { headless?: boolean }; correlationId?: string }
+interface AdapterOptions { targetId?: string; baseUrl?: string; browserType?: 'chromium' | 'firefox' | 'webkit'; launchOptions?: { headless?: boolean }; correlationId?: string }
 export class WebPlaywrightAdapter implements TargetAdapter {
   readonly targetId: string;
   private browser: Browser | undefined;
@@ -11,9 +11,11 @@ export class WebPlaywrightAdapter implements TargetAdapter {
   private readonly browserType: 'chromium' | 'firefox' | 'webkit';
   private readonly launchOptions: { headless?: boolean };
   private readonly correlationId: string;
+  private readonly baseUrl: string;
 
   constructor(options: AdapterOptions = {}) {
-    this.targetId = 'web';
+    this.targetId = options.targetId ?? 'web';
+    this.baseUrl = options.baseUrl ?? '';
     this.browserType = options.browserType ?? 'chromium';
     this.launchOptions = options.launchOptions ?? { headless: true };
     this.correlationId = options.correlationId ?? `e2e-${randomUUID()}`;
@@ -23,7 +25,8 @@ export class WebPlaywrightAdapter implements TargetAdapter {
     if (!this.browser) this.browser = await this.getBrowser().launch(this.launchOptions);
     const context = await this.browser.newContext({ extraHTTPHeaders: { 'X-E2E-Correlation-ID': this.correlationId } });
     const page = await context.newPage();
-    const session: WebSession = { context, page, baseUrl: String(config.options?.baseUrl ?? ''), errors: [], network: [] };
+    const baseUrl = String(config.options?.baseUrl ?? this.baseUrl ?? '');
+    const session: WebSession = { context, page, baseUrl, errors: [], network: [] };
     page.on('console', (message) => { if (message.type() === 'error') session.errors.push(message.text()); });
     page.on('pageerror', (error) => session.errors.push(error.message));
     page.on('response', (response) => session.network.push({ url: response.url(), status: response.status(), method: response.request().method() }));

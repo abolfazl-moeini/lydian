@@ -74,11 +74,9 @@ export async function runScenario(
     const prevReport = process.env.LYDIAN_RUNTIME_REPORT;
     const prevEvidence = process.env.LYDIAN_EVIDENCE_DIR;
     const prevCorrelation = process.env.LYDIAN_CORRELATION_ID;
-    const prevWeb = process.env.LYDIAN_WEB_URL;
     process.env.LYDIAN_RUNTIME_REPORT = reportPath;
     process.env.LYDIAN_EVIDENCE_DIR = evidenceDir;
     process.env.LYDIAN_CORRELATION_ID = correlationId;
-    if (baseUrl) process.env.LYDIAN_WEB_URL = baseUrl;
     let attemptResult;
     try {
       attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor ?? defaultExecutor);
@@ -89,8 +87,6 @@ export async function runScenario(
       else process.env.LYDIAN_EVIDENCE_DIR = prevEvidence;
       if (prevCorrelation === undefined) delete process.env.LYDIAN_CORRELATION_ID;
       else process.env.LYDIAN_CORRELATION_ID = prevCorrelation;
-      if (prevWeb === undefined) delete process.env.LYDIAN_WEB_URL;
-      else process.env.LYDIAN_WEB_URL = prevWeb;
     }
 
     let rawReport: unknown;
