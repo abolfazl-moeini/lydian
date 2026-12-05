@@ -1,0 +1,12 @@
+{
+  "decision": "approved",
+  "checked_at": "2026-12-03T19:27:31.440Z",
+  "revision": "de68661",
+  "expected_digests": [
+    "sha256:5a114362c81f90503dc52fad1f1f3d064dcc0d18b40cbd31a2ff07fa9055cc4a"
+  ],
+  "required_count": 2,
+  "passed_count": 2,
+  "flaky_scenarios": [],
+  "rejections": []
+}

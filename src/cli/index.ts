@@ -1,16 +1,36 @@
+import { createHash } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import { runDoctor } from './doctor.js';
 import { compileAudio, compileRecording, compileText } from './compile-command.js';
 import { runScenario } from './run-command.js';
 import { buildContextPack } from '../evidence/context-pack.js';
-import { readFile } from 'node:fs/promises';
 import { startIngestServer } from '../compiler/ingest-server.js';
 import { AsfVerifyBridge } from '../integrations/asf-bridge.js';
+import { getBuildInfo } from '../core/build-info.js';
+import {
+  evaluateReleaseGate,
+  type ReleaseGateConfig,
+  type ReleaseGateResults,
+} from '../gate/release-gate.js';
+import { runReleaseGate } from '../gate/runner.js';
+import { formatReceipt, type ReceiptFormat } from '../gate/receipt-formatters.js';
+import { GATE_PRESETS, type GatePresetName } from '../gate/presets.js';
 
 function option(args: string[], key: string): string | undefined {
   const index = args.indexOf(key);
   if (index < 0) return undefined;
   const value = args[index + 1];
   return value && !value.startsWith('--') ? value : undefined;
+}
+
+function parseDataFile(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return JSON.parse(trimmed);
+  }
+  return parseYaml(raw);
 }
 
 export const CLI_HELP = `lydian — local cross-platform E2E runner
@@ -24,6 +44,9 @@ Commands:
   compile      Compile input into a Gherkin scenario
   ingest       Receive a local browser recording
   pack-context Build a source context pack from evidence
+  gate         Evaluate release-gate contract (Fail-Closed)
+  release-gate Execute declarative release-gate.yaml across any project stack
+  init-gate    Scaffold a release-gate.yaml preset (npm-cli, python-wheel, wp-plugin, docker-web, mobile)
   verify-asf   Run verification for asf-v6`;
 
 export interface ParsedCliArgs {
@@ -33,9 +56,12 @@ export interface ParsedCliArgs {
   exitCode?: number;
 }
 
-const COMMANDS = new Set(['doctor', 'run', 'compile', 'ingest', 'pack-context', 'verify-asf']);
+const COMMANDS = new Set(['doctor', 'run', 'compile', 'ingest', 'pack-context', 'gate', 'release-gate', 'init-gate', 'verify-asf']);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
+  if (argv.includes('--version') || argv.includes('-v')) {
+    return { command: '__version__', args: argv };
+  }
   if (argv.includes('--help') || argv.includes('-h') || argv.length === 0) {
     return { args: [], help: CLI_HELP };
   }
@@ -50,20 +76,34 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     process.stdout.write(`${parsed.help}\n`);
     return 0;
   }
+  if (parsed.command === '__version__') {
+    const info = getBuildInfo();
+    process.stdout.write(
+      parsed.args.includes('--json')
+        ? `${JSON.stringify(info)}\n`
+        : `${info.name} ${info.version} (${info.buildId})\n`,
+    );
+    return 0;
+  }
   if (parsed.exitCode) {
     process.stderr.write('Unknown command. Run "lydian --help" for usage.\n');
     return parsed.exitCode;
   }
   if (parsed.command === 'doctor') {
     const json = parsed.args.includes('--json');
+    const strict = parsed.args.includes('--strict');
     const hasManifest = parsed.args.includes('--manifest');
     const manifestPath = option(parsed.args, '--manifest');
     if (hasManifest && !manifestPath) {
       process.stderr.write('Missing path after --manifest.\n');
       return 2;
     }
-    const report = await runDoctor(undefined, manifestPath);
-    process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : report.checks.map((check) => `${check.available ? '✓' : '✗'} ${check.name}${check.version ? ` ${check.version}` : ''}`).join('\n') + '\n');
+    const report = await runDoctor(undefined, manifestPath, strict);
+    process.stdout.write(
+      json
+        ? `${JSON.stringify(report, null, 2)}\n`
+        : report.checks.map((check) => `${check.available ? '✓' : '✗'} ${check.name}${check.version ? ` ${check.version}` : ''}`).join('\n') + '\n',
+    );
     return report.exitCode;
   }
   if (parsed.command === 'compile') {
@@ -81,37 +121,63 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (audio) return await compileAudio(manifest, audio, out, lang);
       if (recording) return await compileRecording(manifest, recording, out, lang);
       return await compileText(manifest, text!, out);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
     }
-    catch (error) { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); return 2; }
   }
   if (parsed.command === 'run') {
     const manifest = option(parsed.args, '--manifest');
     const feature = option(parsed.args, '--feature');
     const mode = option(parsed.args, '--mode') ?? 'spec';
-    if (!manifest || !feature) { process.stderr.write('run requires --manifest and --feature.\n'); return 2; }
-    if (mode !== 'spec') { process.stderr.write('Only deterministic --mode spec execution is currently supported.\n'); return 2; }
+    const strict = parsed.args.includes('--strict');
+    const stepsArg = option(parsed.args, '--steps');
+    const stepPaths = stepsArg ? stepsArg.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    if (!manifest || !feature) {
+      process.stderr.write('run requires --manifest and --feature.\n');
+      return 2;
+    }
+    if (mode !== 'spec') {
+      process.stderr.write('Only deterministic --mode spec execution is currently supported.\n');
+      return 2;
+    }
     try {
-      const result = await runScenario(manifest, feature, option(parsed.args, '--out'), undefined, parsed.args.includes('--reconfirm'));
+      const result = await runScenario(manifest, feature, option(parsed.args, '--out'), undefined, parsed.args.includes('--reconfirm'), {
+        stepPaths,
+        strict,
+      });
       process.stdout.write(`${JSON.stringify({ run_id: result.runId, status: result.status, output: result.output })}\n`);
       return result.exitCode;
-    } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); return 2; }
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
   }
   if (parsed.command === 'pack-context') {
     const evidence = option(parsed.args, '--evidence');
     const repo = option(parsed.args, '--repo');
     const out = option(parsed.args, '--out');
-    if (!evidence || !repo || !out) { process.stderr.write('pack-context requires --evidence, --repo, and --out.\n'); return 2; }
+    if (!evidence || !repo || !out) {
+      process.stderr.write('pack-context requires --evidence, --repo, and --out.\n');
+      return 2;
+    }
     try {
       const stack = await readFile(evidence, 'utf8');
       const result = await buildContextPack(stack, repo, out);
       process.stdout.write(`${JSON.stringify(result)}\n`);
       return result.status === 'passed' ? 0 : 2;
-    } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); return 2; }
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
   }
   if (parsed.command === 'ingest') {
     const port = Number(option(parsed.args, '--port') ?? '8765');
     const out = option(parsed.args, '--out') ?? 'recorder-ingest';
-    if (!Number.isInteger(port) || port < 0 || port > 65535) { process.stderr.write('Invalid local port.\n'); return 2; }
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      process.stderr.write('Invalid local port.\n');
+      return 2;
+    }
     const server = await startIngestServer(port, out);
     process.stdout.write(`Listening for local recorder uploads at ${server.url}/api/ingest\n`);
     await new Promise<void>((resolve) => {
@@ -121,41 +187,160 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     await server.close();
     return 0;
   }
+  if (parsed.command === 'gate') {
+    const requiredPath = option(parsed.args, '--required');
+    const resultsPath = option(parsed.args, '--results');
+    const outPath = option(parsed.args, '--out');
+    if (!requiredPath || !resultsPath) {
+      process.stderr.write('gate requires --required and --results.\n');
+      return 2;
+    }
+    try {
+      const config = parseDataFile(await readFile(requiredPath, 'utf8')) as ReleaseGateConfig;
+      const results = parseDataFile(await readFile(resultsPath, 'utf8')) as ReleaseGateResults;
+      const decision = evaluateReleaseGate(config, results);
+      const serialized = `${JSON.stringify(decision, null, 2)}\n`;
+      if (outPath) await writeFile(outPath, serialized, 'utf8');
+      process.stdout.write(serialized);
+      return decision.decision === 'approved' ? 0 : 1;
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+  }
+  if (parsed.command === 'init-gate') {
+    const rawPreset = option(parsed.args, '--preset') ?? 'npm-cli';
+    const preset = (rawPreset === 'host-plugin' ? 'npm-cli' : rawPreset) as GatePresetName;
+    const project = option(parsed.args, '--project') ?? 'my-project';
+    const outPath = option(parsed.args, '--out') ?? 'release-gate.yaml';
+    if (!(preset in GATE_PRESETS)) {
+      process.stderr.write(`Unknown preset "${rawPreset}". Allowed: ${Object.keys(GATE_PRESETS).join(', ')}, host-plugin (alias of npm-cli)\n`);
+      return 2;
+    }
+    const content = GATE_PRESETS[preset](project);
+    await writeFile(outPath, content, 'utf8');
+    process.stdout.write(`Wrote ${preset} release-gate template to ${outPath}\n`);
+    return 0;
+  }
+  if (parsed.command === 'release-gate') {
+    const configPath = option(parsed.args, '--config') ?? 'release-gate.yaml';
+    const outPath = option(parsed.args, '--out');
+    const format = (option(parsed.args, '--format') ?? 'lydian') as ReceiptFormat;
+    const strictRelease = parsed.args.includes('--strict-release') || parsed.args.includes('--strict');
+    if (format !== 'lydian' && format !== 'asf-v2' && format !== 'wpdev-receipt-v2') {
+      process.stderr.write('Unknown --format. Allowed: lydian, asf-v2, wpdev-receipt-v2\n');
+      return 2;
+    }
+    try {
+      const { exitCode, output } = await runReleaseGate(configPath, outPath, { strictRelease });
+      const formatted = formatReceipt(output, format);
+      if (outPath && format !== 'lydian') {
+        await writeFile(outPath, `${JSON.stringify(formatted, null, 2)}\n`, 'utf8');
+      }
+      process.stdout.write(`${JSON.stringify(format === 'lydian' ? output : formatted, null, 2)}\n`);
+      return exitCode;
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+  }
   if (parsed.command === 'verify-asf') {
     const manifest = option(parsed.args, '--manifest');
     const feature = option(parsed.args, '--feature');
     const runDir = option(parsed.args, '--run-dir');
-    if (!manifest || !feature || !runDir) { process.stderr.write('verify-asf requires --manifest, --feature, and --run-dir.\n'); return 2; }
+    const outDir = option(parsed.args, '--out');
+    const artifactPath = option(parsed.args, '--artifact');
+    const expectedBuildId = option(parsed.args, '--expected-build-id');
+    const strict = parsed.args.includes('--strict');
+    const stepsArg = option(parsed.args, '--steps');
+    const stepPaths = stepsArg ? stepsArg.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    if (!manifest || !feature || !runDir) {
+      process.stderr.write('verify-asf requires --manifest, --feature, and --run-dir.\n');
+      return 2;
+    }
     try {
-      const result = await runScenario(manifest, feature, `${runDir}/lydian-evidence`, undefined, parsed.args.includes('--reconfirm'));
-      const reportText = await readFile(`${runDir}/lydian-evidence/${result.runId}/verify-report.json`, 'utf8').catch(() => '{}');
-      const report = JSON.parse(reportText) as Record<string, unknown>;
+      const result = await runScenario(
+        manifest,
+        feature,
+        `${runDir}/lydian-evidence`,
+        undefined,
+        parsed.args.includes('--reconfirm'),
+        { stepPaths, strict },
+      );
+      const reportDir = outDir ?? (parsed.args.includes('--asf-layout') ? join(runDir, 'logs', 'verify') : runDir);
+      const runtime = result.runtimeReport;
       const clamp = (items: unknown, maxItems: number, maxLen: number): string[] =>
         Array.isArray(items) ? items.slice(0, maxItems).map((item) => String(item).slice(0, maxLen)) : [];
       const normalizeRoutes = (items: unknown): string[] =>
         clamp(items, 32, 2048).filter((route) => route.startsWith('/'));
-      const rawRoutes = normalizeRoutes(report.routes);
-      const rawVisited = normalizeRoutes(report.visited);
-      const routes = rawRoutes.length ? rawRoutes : ['/'];
-      const visited = rawVisited.length ? rawVisited : ['/'];
-      const rawErrors = clamp(report.errors, 50, 500);
-      const errors = result.status === 'passed'
-        ? rawErrors
-        : (rawErrors.length ? rawErrors : [String(result.output || result.status).slice(0, 500)]);
-      const bridge = new AsfVerifyBridge(runDir, result.runId);
-      await bridge.write({
-        passed: result.status === 'passed',
-        routes,
-        visited,
-        errors,
-        runtime_log_evidence: clamp(report.runtime_log_evidence, 50, 500),
-      });
-      await bridge.heartbeat(result.status, 'run_end');
-      process.stdout.write(`${JSON.stringify({ run_id: result.runId, status: result.status, verify_report: `${runDir}/verify-report.json` })}\n`);
+
+      const routes = runtime ? normalizeRoutes(runtime.routes) : [];
+      const visited = runtime ? normalizeRoutes(runtime.visited) : [];
+      const runtimeErrors = runtime ? clamp(runtime.errors, 50, 500) : [];
+      const runtimeLogs = runtime ? clamp(runtime.runtime_log_evidence, 50, 500) : [];
+
+      let artifactDigest = 'sha256:none';
+      if (artifactPath) {
+        const buf = await readFile(artifactPath);
+        artifactDigest = `sha256:${createHash('sha256').update(buf).digest('hex')}`;
+      }
+
+      const hasValidRuntimeEvidence = Boolean(runtime && routes.length > 0 && visited.length > 0);
+      const effectivePassed = result.status === 'passed' && hasValidRuntimeEvidence;
+      const errors = effectivePassed
+        ? runtimeErrors
+        : (runtimeErrors.length
+            ? runtimeErrors
+            : [String(result.output || (hasValidRuntimeEvidence ? result.status : 'Missing runtime route evidence')).slice(0, 500)]);
+
+      const bridge = new AsfVerifyBridge(reportDir, result.runId);
+      const { buildId } = getBuildInfo();
+      if (artifactPath || expectedBuildId) {
+        await bridge.write({
+          schema_version: 2,
+          passed: effectivePassed,
+          status: effectivePassed ? 'passed' : result.status === 'passed' ? 'inconclusive' : result.status,
+          release_candidate: {
+            revision: 'local',
+            artifact_digest: artifactDigest,
+            ...(expectedBuildId ? { expected_build_id: expectedBuildId } : {}),
+          },
+          running_build_id: buildId,
+          routes,
+          visited,
+          scenarios: [
+            {
+              id: feature,
+              environment: 'asf-verify',
+              status: effectivePassed ? 'passed' : result.status === 'passed' ? 'inconclusive' : result.status,
+              artifact_digest: artifactDigest,
+              running_build_id: buildId,
+            },
+          ],
+          gate_decision: effectivePassed ? 'approved' : 'rejected',
+          errors,
+          runtime_log_evidence: runtimeLogs,
+        });
+      } else {
+        await bridge.write({
+          passed: effectivePassed,
+          routes,
+          visited,
+          errors,
+          runtime_log_evidence: runtimeLogs,
+        });
+      }
+      await bridge.heartbeat(effectivePassed ? 'passed' : result.status, 'run_end');
+      process.stdout.write(
+        `${JSON.stringify({ run_id: result.runId, status: effectivePassed ? 'passed' : result.status, verify_report: join(reportDir, 'verify-report.json') })}\n`,
+      );
+      if (!effectivePassed && result.exitCode === 0) return 1;
       return result.exitCode;
-    } catch (error) { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); return 2; }
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
   }
   process.stderr.write(`Command "${parsed.command}" is not implemented yet.\n`);
   return 2;
 }
-

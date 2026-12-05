@@ -37,6 +37,7 @@ export async function runScenario(
   out = 'evidence',
   executor?: ScenarioExecutor,
   reconfirm = false,
+  options: { stepPaths?: string[]; strict?: boolean } = {},
 ): Promise<RunResult> {
   const runId = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '').replace('T', '-')}-${randomUUID().slice(0, 4)}`;
   const correlationId = `e2e-${randomUUID()}`;
@@ -79,7 +80,7 @@ export async function runScenario(
     process.env.LYDIAN_CORRELATION_ID = correlationId;
     let attemptResult;
     try {
-      attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor);
+      attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor, options.stepPaths);
     } finally {
       if (prevReport === undefined) delete process.env.LYDIAN_RUNTIME_REPORT;
       else process.env.LYDIAN_RUNTIME_REPORT = prevReport;
@@ -173,8 +174,14 @@ export async function runScenario(
   if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
   if (runtimeReport) await bundle.writeJson('verify-report.json', runtimeReport);
   await bundle.appendTelemetry({ run_id: runId, event: 'run_end', step_id: '', status });
+  const exitCode: 0 | 1 | 2 =
+    status === 'passed'
+      ? 0
+      : options.strict || status === 'failed' || status === 'confirmed_defect'
+        ? 1
+        : 2;
   return {
-    exitCode: status === 'passed' ? 0 : status === 'failed' || status === 'confirmed_defect' ? 1 : 2,
+    exitCode,
     status,
     runId,
     output,

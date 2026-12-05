@@ -1,4 +1,5 @@
 import { World, setWorldConstructor } from '@cucumber/cucumber';
+import type { Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { SharedTestContext } from '../core/context.js';
 import { ProofGate } from '../core/proof-gate.js';
@@ -110,6 +111,26 @@ export class LydianWorld extends World {
     // Re-check authorization on every access, not only at session creation.
     this.requireActor(actor, targetId);
     return this.context.getSession(actor, targetId);
+  }
+
+  /** Alias for ensureWebPage, kept short for step definitions that drive Playwright directly. */
+  page(actor: string): Page {
+    return this.ensureWebPage(actor);
+  }
+
+  /** Return the live Playwright page owned by the actor's active web session. */
+  ensureWebPage(actor: string): Page {
+    const target = this.activeTarget(actor);
+    const manifestTarget = this.manifestTarget(target);
+    if (manifestTarget.type !== 'web') {
+      throw new CoverageGapError(`Target ${target} is type ${manifestTarget.type}, not web`);
+    }
+    const handle = this.session(actor, target);
+    const page = (handle.native as { page?: Page } | undefined)?.page;
+    if (!page || page.isClosed()) {
+      throw new BlockedError(`No active Playwright page for ${actor} on ${target}`);
+    }
+    return page;
   }
 
   async captureAndClose(): Promise<void> {

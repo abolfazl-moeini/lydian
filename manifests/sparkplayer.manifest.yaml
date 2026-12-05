@@ -1,0 +1,20 @@
+project: sparkplayer
+reset_hook: APP_ENV=testing php artisan e2e:reset-webapp
+targets:
+  web_portal:
+    type: web
+    driver: playwright
+    base_url: http://127.0.0.1:8019
+  api:
+    type: http
+    base_url: http://127.0.0.1:8019/api/v1
+actors:
+  admin:
+    role: admin
+    allowed_targets: [web_portal, api]
+  instructor:
+    role: instructor
+    allowed_targets: [web_portal, api]
+  student:
+    role: student
+    allowed_targets: [web_portal, api]

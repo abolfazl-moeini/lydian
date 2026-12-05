@@ -1,0 +1,24 @@
+schema_version: 1
+project: lydian
+artifact:
+  build_cmd: "npm run build"
+  path: "{tmp}/pack/*.tgz"
+  build_id_env: "LYDIAN_BUILD_ID"
+clean_room:
+  driver: "npm-tarball"
+preflight:
+  require_clean_git: true
+identity_probe:
+  cmd: "lydian --version --json"
+  json_field: "buildId"
+scenarios:
+  - id: "tarball-cli-and-doctor-strict"
+    environment: "clean-temp-install"
+    kind: "positive"
+    cmd: "lydian doctor --strict"
+    expect_exit: 0
+  - id: "recorder-mv3-bundle-present"
+    environment: "clean-temp-install"
+    kind: "positive"
+    cmd: "test -f ./node_modules/lydian/recorder-extension/manifest.json"
+    expect_exit: 0

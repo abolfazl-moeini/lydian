@@ -1,13 +1,33 @@
 {
   "name": "lydian",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "bin": {
-    "lydian": "./bin/lydian.ts"
+    "lydian": "./dist/bin/lydian.js"
   },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "recorder-extension/dist",
+    "recorder-extension/manifest.json",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "test": "vitest run",
+    "test:fast": "vitest run tests/unit",
+    "test:contract": "vitest run tests/integration/asf-report-validation.test.ts tests/integration/asf-bridge.test.ts tests/integration/status-transport.test.ts",
+    "test:e2e": "vitest run tests/integration/web-playwright.test.ts tests/integration/cucumber-runner.test.ts",
+    "release:gate": "lydian release-gate --config release-gate.yaml --out release-gate.json --strict-release",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lydian": "tsx bin/lydian.ts",
@@ -16,22 +36,22 @@
     "test:live": "vitest run tests/live"
   },
   "dependencies": {
+    "@cucumber/cucumber": "^13.3.0",
+    "@playwright/test": "^1.65.1",
     "fflate": "^0.8.3",
+    "tsx": "^4.20.6",
+    "xstate": "^5.33.4",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },
   "devDependencies": {
-    "@cucumber/cucumber": "^13.3.0",
     "@eslint/js": "^9.39.1",
-    "@playwright/test": "^1.65.1",
     "@types/node": "^24.10.1",
-    "eslint": "^9.39.1",
     "esbuild": "^0.28.2",
+    "eslint": "^9.39.1",
     "globals": "^16.5.0",
-    "tsx": "^4.20.6",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.48.1",
-    "vitest": "^4.0.13",
-    "xstate": "^5.33.4"
+    "vitest": "^4.0.13"
   }
 }

@@ -202,8 +202,8 @@ actors:
       expect(code).toBe(2);
       const report = JSON.parse(await readFile(join(runDir, 'verify-report.json'), 'utf8')) as { passed: boolean; routes: string[]; visited: string[]; errors: string[] };
       expect(report.passed).toBe(false);
-      expect(report.routes.length).toBeGreaterThan(0);
-      expect(report.visited.length).toBeGreaterThan(0);
+      expect(report.routes).toEqual([]);
+      expect(report.visited).toEqual([]);
       expect(report.errors.length).toBeGreaterThan(0);
     } finally { await rm(runDir, { recursive: true, force: true }); }
   });

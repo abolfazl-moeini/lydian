@@ -1,12 +1,16 @@
 import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { mkdir, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadManifest } from '../core/manifest.js';
 import type { RunStatus } from '../core/status.js';
 import { readRunStatusFile, type RunStatusFile } from '../core/run-status-file.js';
 
 const exec = promisify(execFile);
+const require = createRequire(import.meta.url);
 
 export type ScenarioExecutor = (feature: string, reportPath?: string) => Promise<void>;
 
@@ -18,12 +22,33 @@ export interface AttemptResult {
   attemptDir: string;
 }
 
+function resolveCucumberBin(): string {
+  try {
+    const pkgJson = require.resolve('@cucumber/cucumber/package.json');
+    const candidate = join(dirname(pkgJson), 'bin', 'cucumber-js');
+    if (existsSync(candidate)) return candidate;
+  } catch {
+    // Fallback to local node_modules
+  }
+  return resolve('node_modules/.bin/cucumber-js');
+}
+
+function resolveDefaultWorldPath(): string | undefined {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(here, '../steps/world.js'),
+    join(here, '../steps/world.ts'),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
 export async function executeAttempt(
   runDir: string,
   attempt: 1 | 2,
   manifestPath: string,
   featurePath: string,
   executor?: ScenarioExecutor,
+  stepPaths: string[] = [],
 ): Promise<AttemptResult> {
   const attemptDir = join(resolve(runDir), 'attempts', String(attempt));
   await mkdir(attemptDir, { recursive: true });
@@ -62,8 +87,24 @@ export async function executeAttempt(
       await executor(resolve(featurePath), undefined);
     } else {
       const env: NodeJS.ProcessEnv = { ...process.env };
-      env.NODE_OPTIONS = [env.NODE_OPTIONS, '--import tsx'].filter(Boolean).join(' ');
-      const result = await exec('node_modules/.bin/cucumber-js', [resolve(featurePath)], { env });
+      const extraSteps = stepPaths.length
+        ? stepPaths
+        : (process.env.LYDIAN_STEPS_PATHS?.split(',').map((s) => s.trim()).filter(Boolean) ?? []);
+      const worldPath = resolveDefaultWorldPath();
+      const imports = [...(extraSteps.length && worldPath ? [worldPath] : []), ...extraSteps];
+      const needsTsx = imports.length === 0 || imports.some((p) => p.endsWith('.ts'));
+      if (needsTsx) {
+        let tsxLoader = 'tsx';
+        try {
+          tsxLoader = require.resolve('tsx');
+        } catch {
+          // Fallback to bare specifier
+        }
+        env.NODE_OPTIONS = [env.NODE_OPTIONS, `--import ${tsxLoader}`].filter(Boolean).join(' ');
+      }
+      const cucumberArgs = [resolve(featurePath), ...imports.flatMap((p) => ['--import', p])];
+      const cucumberBin = resolveCucumberBin();
+      const result = await exec(cucumberBin, cucumberArgs, { env });
       output = result.stdout;
     }
   } catch (error) {
