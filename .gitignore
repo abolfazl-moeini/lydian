@@ -2,8 +2,8 @@ node_modules/
 dist/
 recorder-extension/dist/
 coverage/
-evidence/
-recorder-ingest/
+/evidence/
+/recorder-ingest/
 .env
 .env.*
 *.env

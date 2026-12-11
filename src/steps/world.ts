@@ -13,6 +13,11 @@ import type { AdapterRegistry } from '../adapters/registry.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { redactSecrets } from '../evidence/redact.js';
+import { EvidenceBundler } from '../evidence/bundler.js';
+import { boundReportErrors, boundReportRoutes } from './report-bounds.js';
+import { getBuildInfo } from '../core/build-info.js';
+import { EXECUTION_POLICY_ENV, parseExecutionPolicyEnv, type ExecutionPolicy } from '../visual/policy.js';
+import { parseVisualAudit, type VisualAudit } from '../visual/rules.js';
 
 export class LydianWorld extends World {
   readonly context = new SharedTestContext(process.env.LYDIAN_CORRELATION_ID);
@@ -24,9 +29,31 @@ export class LydianWorld extends World {
   readonly assertions: Array<{ actor: string; stepId: string; layers: Record<string, boolean> }> = [];
   readonly failures: Array<{ status: RunStatus; message: string }> = [];
   proofsRun = 0;
+  private lifecycleFinalized = false;
   private registryCache: AdapterRegistry | undefined;
   private manifestCache: AppManifest | undefined;
   private configError: string | undefined;
+  private policyCache: ExecutionPolicy | undefined;
+
+  /** Execution policy carried from the runner; missing/invalid env fails closed. */
+  executionPolicy(): ExecutionPolicy {
+    this.policyCache ??= parseExecutionPolicyEnv(process.env[EXECUTION_POLICY_ENV]);
+    return this.policyCache;
+  }
+
+  /** Validate then persist a visual audit (advisory findings never touch proofsRun/failures). */
+  async writeVisualAudit(stepId: string, audit: VisualAudit): Promise<void> {
+    const evidenceDir = process.env.LYDIAN_EVIDENCE_DIR;
+    if (!evidenceDir) return;
+    const validated = parseVisualAudit(audit);
+    await EvidenceBundler.forDirectory(evidenceDir).writeStepEvidence(stepId, { 'visual-audit.json': validated });
+  }
+
+  async writeMaskedPng(stepId: string, bytes: Uint8Array): Promise<void> {
+    const evidenceDir = process.env.LYDIAN_EVIDENCE_DIR;
+    if (!evidenceDir) return;
+    await EvidenceBundler.forDirectory(evidenceDir).writeBinaryStepEvidence(stepId, 'visual-masked.png', bytes, { maxBytes: 768 * 1024 });
+  }
 
   private manifest(): AppManifest {
     if (this.manifestCache) return this.manifestCache;
@@ -83,6 +110,10 @@ export class LydianWorld extends World {
     } catch {
       throw new CoverageGapError(`Unknown target: ${targetId}`);
     }
+  }
+
+  manifestSnapshot(): AppManifest {
+    return this.manifest();
   }
 
   manifestTarget(targetId: string): AppManifest['targets'][string] {
@@ -170,7 +201,7 @@ export class LydianWorld extends World {
           if (screenshot && screenshot.byteLength > 0) {
             await writeFile(join(directory, 'after.png'), screenshot, { mode: 0o600 });
           }
-          const har = { log: { version: '1.2', creator: { name: 'lydian', version: '0.1.0' }, entries: networkEntries.map((item) => ({ startedDateTime: new Date().toISOString(), time: 0, request: { method: item.method, url: item.url, headers: [] }, response: { status: item.status, headers: [], content: { size: 0 } } })) } };
+          const har = { log: { version: '1.2', creator: { name: 'lydian', version: getBuildInfo().version }, entries: networkEntries.map((item) => ({ startedDateTime: new Date().toISOString(), time: 0, request: { method: item.method, url: item.url, headers: [] }, response: { status: item.status, headers: [], content: { size: 0 } } })) } };
           await writeFile(join(directory, 'network.har'), JSON.stringify(redactSecrets(har), null, 2), { mode: 0o600 });
           await writeFile(join(directory, 'console.log'), redactSecrets(consoleErrors.join('\n')), { mode: 0o600 });
         }
@@ -190,10 +221,24 @@ export class LydianWorld extends World {
       }
     }
     if (process.env.LYDIAN_RUNTIME_REPORT) {
-      const visited = this.visited.size > 0 ? [...this.visited] : ['/'];
-      const report = { passed: this.errors.length === 0 && this.proofsRun > 0, routes: visited, visited, errors: this.errors, runtime_log_evidence: [] as string[] };
+      const visited = boundReportRoutes(this.visited);
+      // Official step failures (incl. approved visual rules) must surface in the
+      // runtime report so passed/verdicts agree; advisory audits never land here.
+      // No fabricated routes: empty visited can never pass.
+      const boundedErrors = boundReportErrors([...this.errors, ...this.failures.map((failure) => failure.message)]);
+      const report = { passed: boundedErrors.length === 0 && this.proofsRun > 0 && visited.length > 0, routes: visited, visited, errors: boundedErrors, runtime_log_evidence: [] as string[] };
       await mkdir(join(process.env.LYDIAN_RUNTIME_REPORT, '..'), { recursive: true });
       await writeFile(process.env.LYDIAN_RUNTIME_REPORT, `${JSON.stringify(redactSecrets(report), null, 2)}\n`, { mode: 0o600 });
+    }
+  }
+
+  async finalizeLifecycle(): Promise<void> {
+    if (this.lifecycleFinalized) return;
+    this.lifecycleFinalized = true;
+    try {
+      await this.captureAndClose();
+    } finally {
+      await this.writeStatusFile();
     }
   }
 }
