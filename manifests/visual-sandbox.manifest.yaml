@@ -1,0 +1,35 @@
+project: lydian-visual-sandbox
+reset_hook: POST /__test/reset
+targets:
+  web_portal:
+    type: web
+    driver: playwright
+    base_url: "http://127.0.0.1:8917"
+actors:
+  applicant:
+    role: applicant
+    allowed_targets: [web_portal]
+  reviewer:
+    role: reviewer
+    allowed_targets: [web_portal]
+visual_grounding:
+  enabled: true
+  allow_cloud_vision: false
+  capture_profiles:
+    - target: web_portal
+      profile_id: sandbox-rtl
+  providers:
+    primary:
+      profile_id: nvidia-free
+      provider: nvidia
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    fallback:
+      profile_id: openrouter-qwen
+      provider: openrouter
+      model: qwen/qwen3-vl-235b-a22b-instruct
+      trigger_on: [429, "5xx", "timeout"]
+  limits:
+    max_calls_per_run: 10
+    max_cost_microusd: 50000
+    attempt_timeout_ms: 15000
+    run_timeout_ms: 60000

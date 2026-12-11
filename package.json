@@ -1,6 +1,6 @@
 {
   "name": "lydian",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "type": "module",
   "bin": {
     "lydian": "./dist/bin/lydian.js"
@@ -11,6 +11,10 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
+    },
+    "./steps": {
+      "types": "./dist/src/steps/sdk.d.ts",
+      "default": "./dist/src/steps/sdk.js"
     }
   },
   "files": [
@@ -25,8 +29,8 @@
     "prepack": "npm run build",
     "test": "vitest run",
     "test:fast": "vitest run tests/unit",
-    "test:contract": "vitest run tests/integration/asf-report-validation.test.ts tests/integration/asf-bridge.test.ts tests/integration/status-transport.test.ts",
-    "test:e2e": "vitest run tests/integration/web-playwright.test.ts tests/integration/cucumber-runner.test.ts",
+    "test:contract": "vitest run tests/integration/asf-report-validation.test.ts tests/integration/asf-bridge.test.ts tests/integration/status-transport.test.ts tests/integration/visual-grounding.test.ts tests/integration/visual-release-gate.test.ts",
+    "test:e2e": "vitest run tests/integration/web-playwright.test.ts tests/integration/cucumber-runner.test.ts tests/integration/visual-e2e.test.ts",
     "release:gate": "lydian release-gate --config release-gate.yaml --out release-gate.json --strict-release",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",

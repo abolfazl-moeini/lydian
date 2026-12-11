@@ -10,6 +10,13 @@ import { reconfirmFailures } from '../core/reconfirm.js';
 import { executeAttempt, type ScenarioExecutor } from './attempt.js';
 import type { RunStatusFile } from '../core/run-status-file.js';
 import { parseAsfReport, type AsfReport } from '../integrations/asf-report.js';
+import {
+  EXECUTION_POLICY_ENV,
+  resolveExecutionPolicy,
+  serializeExecutionPolicy,
+  type ExecutionPolicy,
+  type ExecutionPolicyInput,
+} from '../visual/policy.js';
 
 const exec = promisify(execFile);
 export type { ScenarioExecutor };
@@ -37,8 +44,13 @@ export async function runScenario(
   out = 'evidence',
   executor?: ScenarioExecutor,
   reconfirm = false,
-  options: { stepPaths?: string[]; strict?: boolean } = {},
+  options: { stepPaths?: string[]; strict?: boolean; policy?: ExecutionPolicyInput } = {},
 ): Promise<RunResult> {
+  const executionPolicy: ExecutionPolicy = resolveExecutionPolicy({
+    ...(options.policy?.mode ? { mode: options.policy.mode } : {}),
+    strict: options.strict ?? false,
+    allowCloudVision: options.policy?.allowCloudVision ?? false,
+  });
   const runId = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '').replace('T', '-')}-${randomUUID().slice(0, 4)}`;
   const correlationId = `e2e-${randomUUID()}`;
   const evidenceDir = resolve(out, runId);
@@ -52,7 +64,7 @@ export async function runScenario(
   try {
     manifest = await loadManifest(manifestPath);
   } catch (error) {
-    return blockedRun(bundle, runId, correlationId, startedAt, featurePath, `Invalid manifest: ${error instanceof Error ? error.message : String(error)}`);
+    return blockedRun(bundle, runId, correlationId, startedAt, featurePath, `Invalid manifest: ${error instanceof Error ? error.message : String(error)}`, executionPolicy.mode);
   }
   const webTarget = Object.values(manifest.targets).find((item) => item.type === 'web');
   const baseUrl = webTarget?.type === 'web' ? webTarget.base_url : undefined;
@@ -75,9 +87,11 @@ export async function runScenario(
     const prevReport = process.env.LYDIAN_RUNTIME_REPORT;
     const prevEvidence = process.env.LYDIAN_EVIDENCE_DIR;
     const prevCorrelation = process.env.LYDIAN_CORRELATION_ID;
+    const prevPolicy = process.env[EXECUTION_POLICY_ENV];
     process.env.LYDIAN_RUNTIME_REPORT = reportPath;
     process.env.LYDIAN_EVIDENCE_DIR = evidenceDir;
     process.env.LYDIAN_CORRELATION_ID = correlationId;
+    process.env[EXECUTION_POLICY_ENV] = serializeExecutionPolicy(executionPolicy);
     let attemptResult;
     try {
       attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor, options.stepPaths);
@@ -88,6 +102,8 @@ export async function runScenario(
       else process.env.LYDIAN_EVIDENCE_DIR = prevEvidence;
       if (prevCorrelation === undefined) delete process.env.LYDIAN_CORRELATION_ID;
       else process.env.LYDIAN_CORRELATION_ID = prevCorrelation;
+      if (prevPolicy === undefined) delete process.env[EXECUTION_POLICY_ENV];
+      else process.env[EXECUTION_POLICY_ENV] = prevPolicy;
     }
 
     let rawReport: unknown;
@@ -141,7 +157,10 @@ export async function runScenario(
       try {
         const reconfirmed = await reconfirmFailures(
           fingerprint,
-          () => executeReset(manifest.reset_hook, baseUrl),
+          () => executeReset(manifest.reset_hook, baseUrl, {
+            project: manifest.project,
+            manifestPath: resolve(manifestPath),
+          }),
           async () => {
             const confirmation = await execute(2);
             runtimeReport = confirmation.runtimeReport ?? runtimeReport;
@@ -168,7 +187,7 @@ export async function runScenario(
     (status === 'confirmed_defect' || status === 'failed') && fingerprint
       ? [{ feature_file: featurePath, status, fingerprint, step: '', layer: '' }]
       : [];
-  const summary = { run_id: runId, mode: 'spec', status, correlation_id: correlationId, feature_file: featurePath, started_at: startedAt, finished_at: finishedAt, counts, defects };
+  const summary = { run_id: runId, mode: executionPolicy.mode, status, correlation_id: correlationId, feature_file: featurePath, started_at: startedAt, finished_at: finishedAt, counts, defects };
   RunSummarySchema.parse(summary);
   await bundle.writeJson('summary.json', summary);
   if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
@@ -197,12 +216,13 @@ async function blockedRun(
   startedAt: string,
   featureFile: string,
   output: string,
+  mode: 'spec' | 'exploratory' = 'spec',
 ): Promise<RunResult> {
   const status: RunStatus = 'blocked';
   const counts = Object.fromEntries(RUN_STATUSES.map((item) => [item, item === status ? 1 : 0]));
   const summary = {
     run_id: runId,
-    mode: 'spec',
+    mode,
     status,
     correlation_id: correlationId,
     feature_file: featureFile,
@@ -218,12 +238,23 @@ async function blockedRun(
   return { exitCode: 2, status, runId, output };
 }
 
-async function executeReset(hook: string, baseUrl?: string): Promise<void> {
+async function executeReset(
+  hook: string,
+  baseUrl?: string,
+  ctx?: { project?: string; manifestPath?: string },
+): Promise<void> {
   const post = /^POST\s+(\S+)$/.exec(hook);
   if (post && baseUrl) {
     const response = await fetch(new URL(post[1]!, baseUrl), { method: 'POST' });
     if (!response.ok) throw new Error(`reset_hook failed with HTTP ${response.status}`);
     return;
   }
-  await exec('sh', ['-lc', hook]);
+  await exec('sh', ['-lc', hook], {
+    env: {
+      ...process.env,
+      LYDIAN_PROJECT: ctx?.project ?? '',
+      LYDIAN_BASE_URL: baseUrl ?? '',
+      LYDIAN_MANIFEST: ctx?.manifestPath ?? '',
+    },
+  });
 }

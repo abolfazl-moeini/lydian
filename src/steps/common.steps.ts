@@ -1,8 +1,9 @@
-import { After, Given, Then, When } from '@cucumber/cucumber';
+import { Given, Then, When } from '@cucumber/cucumber';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LydianWorld } from './world.js';
 import { BlockedError, CoverageGapError, OfficialStatusError } from '../core/errors.js';
+import './lifecycle.js';
 
 Given('{word} is using web target {string}', async function (this: LydianWorld, actor: string, target: string) {
   await this.step(async () => {
@@ -122,12 +123,4 @@ Then('{word} proves no blank item was created after reload and in {word} session
     if (!result.passed) throw new OfficialStatusError('failed', `Empty request validation proof failed: ${result.failedLayers.join(', ')}`);
     this.proofsRun += 1;
   });
-});
-
-After(async function (this: LydianWorld) {
-  try {
-    await this.captureAndClose();
-  } finally {
-    await this.writeStatusFile();
-  }
 });

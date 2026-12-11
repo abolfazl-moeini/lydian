@@ -1,11 +1,14 @@
 schema_version: 1
 project: lydian
 artifact:
-  build_cmd: "npm run build"
+  build_cmd: "mkdir -p {tmp}/pack && npm run build && npm pack --ignore-scripts --pack-destination {tmp}/pack"
   path: "{tmp}/pack/*.tgz"
   build_id_env: "LYDIAN_BUILD_ID"
 clean_room:
   driver: "npm-tarball"
+  offline: true
+  install_cmd: "node {root}/tests/fixtures/visual-web/serve.mjs > {tmp}/visual-server.log 2>&1 & echo $! > {tmp}/visual-server.pid; sleep 1"
+  teardown_cmd: "kill $(cat {tmp}/visual-server.pid) 2>/dev/null || true"
 preflight:
   require_clean_git: true
 identity_probe:
@@ -22,3 +25,28 @@ scenarios:
     kind: "positive"
     cmd: "test -f ./node_modules/lydian/recorder-extension/manifest.json"
     expect_exit: 0
+  - id: "VG-G01-visual-geometry-positive"
+    environment: "clean-temp-install"
+    kind: "positive"
+    cmd: "lydian run --strict --manifest {root}/manifests/visual-sandbox.manifest.yaml --feature {root}/features/visual-geometry.feature --out {tmp}/vg-g01"
+    expect_exit: 0
+    assert_json:
+      status: "passed"
+    timeout_ms: 180000
+  - id: "VG-G02-visual-rule-violation"
+    environment: "clean-temp-install"
+    kind: "negative"
+    cmd: "lydian run --strict --manifest {root}/manifests/visual-sandbox.manifest.yaml --feature {root}/features/visual-rule-violation.feature --out {tmp}/vg-g02"
+    expect_exit: "non-zero"
+    assert_json:
+      status: "failed"
+    assert_stdout_regex: "VG-GAP-1"
+    timeout_ms: 180000
+  - id: "VG-G03-vision-blocked-in-strict"
+    environment: "clean-temp-install"
+    kind: "negative"
+    cmd: "lydian run --strict --manifest {root}/manifests/visual-sandbox.manifest.yaml --feature {root}/features/visual-vision-required.feature --out {tmp}/vg-g03"
+    expect_exit: "non-zero"
+    assert_json:
+      status: "coverage_gap"
+    timeout_ms: 180000

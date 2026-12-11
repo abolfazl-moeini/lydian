@@ -98,7 +98,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       process.stderr.write('Missing path after --manifest.\n');
       return 2;
     }
-    const report = await runDoctor(undefined, manifestPath, strict);
+    const visionProfile = option(parsed.args, '--vision-profile');
+    const report = await runDoctor(undefined, manifestPath, strict, visionProfile ? { visionProfileId: visionProfile } : {});
     process.stdout.write(
       json
         ? `${JSON.stringify(report, null, 2)}\n`
@@ -137,14 +138,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       process.stderr.write('run requires --manifest and --feature.\n');
       return 2;
     }
-    if (mode !== 'spec') {
-      process.stderr.write('Only deterministic --mode spec execution is currently supported.\n');
+    if (mode !== 'spec' && mode !== 'exploratory') {
+      process.stderr.write('Unknown --mode. Allowed: spec, exploratory.\n');
       return 2;
     }
     try {
       const result = await runScenario(manifest, feature, option(parsed.args, '--out'), undefined, parsed.args.includes('--reconfirm'), {
         stepPaths,
         strict,
+        policy: { mode: mode as 'spec' | 'exploratory', allowCloudVision: parsed.args.includes('--allow-cloud-vision') },
       });
       process.stdout.write(`${JSON.stringify({ run_id: result.runId, status: result.status, output: result.output })}\n`);
       return result.exitCode;
@@ -259,13 +261,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 2;
     }
     try {
+      const verifyMode = option(parsed.args, '--mode') ?? 'spec';
+      if (verifyMode !== 'spec' && verifyMode !== 'exploratory') {
+        process.stderr.write('Unknown --mode. Allowed: spec, exploratory.\n');
+        return 2;
+      }
       const result = await runScenario(
         manifest,
         feature,
         `${runDir}/lydian-evidence`,
         undefined,
         parsed.args.includes('--reconfirm'),
-        { stepPaths, strict },
+        { stepPaths, strict, policy: { mode: verifyMode as 'spec' | 'exploratory', allowCloudVision: parsed.args.includes('--allow-cloud-vision') } },
       );
       const reportDir = outDir ?? (parsed.args.includes('--asf-layout') ? join(runDir, 'logs', 'verify') : runDir);
       const runtime = result.runtimeReport;

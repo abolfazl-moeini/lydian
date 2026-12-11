@@ -33,13 +33,14 @@ function resolveCucumberBin(): string {
   return resolve('node_modules/.bin/cucumber-js');
 }
 
-function resolveDefaultWorldPath(): string | undefined {
+function resolveDefaultStepImports(): string[] {
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(here, '../steps/world.js'),
-    join(here, '../steps/world.ts'),
-  ];
-  return candidates.find((p) => existsSync(p));
+  const resolveFirst = (names: string[]) => names.map((n) => join(here, '../steps', n)).find((p) => existsSync(p));
+  const worldPath = resolveFirst(['world.js', 'world.ts']);
+  const lifecyclePath = resolveFirst(['lifecycle.js', 'lifecycle.ts']);
+  const commonPath = resolveFirst(['common.steps.js', 'common.steps.ts']);
+  const visualPath = resolveFirst(['visual.steps.js', 'visual.steps.ts']);
+  return [worldPath, lifecyclePath, commonPath, visualPath].filter((p): p is string => Boolean(p));
 }
 
 export async function executeAttempt(
@@ -90,8 +91,10 @@ export async function executeAttempt(
       const extraSteps = stepPaths.length
         ? stepPaths
         : (process.env.LYDIAN_STEPS_PATHS?.split(',').map((s) => s.trim()).filter(Boolean) ?? []);
-      const worldPath = resolveDefaultWorldPath();
-      const imports = [...(extraSteps.length && worldPath ? [worldPath] : []), ...extraSteps];
+      const defaultImports = resolveDefaultStepImports();
+      // Packaged world/lifecycle/common/visual steps are always imported; relying on a
+      // cucumber.mjs in the caller's cwd breaks installed-CLI runs from empty directories.
+      const imports = [...defaultImports, ...extraSteps];
       const needsTsx = imports.length === 0 || imports.some((p) => p.endsWith('.ts'));
       if (needsTsx) {
         let tsxLoader = 'tsx';

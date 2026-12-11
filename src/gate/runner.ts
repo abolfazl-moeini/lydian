@@ -85,8 +85,10 @@ export const ReleaseGateSpecSchema = z
         compose_file: z.string().min(1).optional(),
         php_version: z.string().min(1).optional(),
         debug_log: z.string().min(1).optional(),
+        // When true, npm installs use only the pre-populated local cache (clean-room offline proof).
+        offline: z.boolean().default(false),
       })
-      .default({ driver: 'none', env: {} }),
+      .default({ driver: 'none', env: {}, offline: false }),
     identity_probe: z
       .object({
         cmd: z.string().min(1),
@@ -195,10 +197,14 @@ function provisionBasicRoom(
   installDir: string,
   tmpRoot: string,
   env: NodeJS.ProcessEnv,
+  options: { offline?: boolean } = {},
 ): { extraPath?: string } {
   mkdirSync(installDir, { recursive: true });
   if (driver === 'npm-tarball') {
-    const res = spawnSync('npm', ['install', '--no-save', '--ignore-scripts', artifactPath], {
+    const installArgs = options.offline
+      ? ['install', '--offline', '--no-audit', '--no-fund', '--ignore-scripts', artifactPath]
+      : ['install', '--no-save', '--ignore-scripts', artifactPath];
+    const res = spawnSync('npm', installArgs, {
       cwd: installDir,
       env,
       encoding: 'utf8',
@@ -313,6 +319,11 @@ export async function runReleaseGate(
     LYDIAN_INSTALL_DIR: installDir,
     LYDIAN_TMP_DIR: tmpRoot,
   };
+  if (options.strictRelease || spec.clean_room.offline) {
+    // The release gate is deterministic-only: provider keys never enter gate processes.
+    delete baseEnv.OPENROUTER_API_KEY;
+    delete baseEnv.NVIDIA_API_KEY;
+  }
   if (port) {
     baseEnv.LYDIAN_BASE_URL = baseUrl!;
     baseEnv.PORT = String(port);
@@ -376,7 +387,7 @@ export async function runReleaseGate(
         env: baseEnv,
       });
     } else {
-      const provisioned = provisionBasicRoom(driver, artifactPath, installDir, tmpRoot, baseEnv);
+      const provisioned = provisionBasicRoom(driver, artifactPath, installDir, tmpRoot, baseEnv, { offline: spec.clean_room.offline });
       if (provisioned.extraPath) {
         baseEnv.PATH = `${provisioned.extraPath}:${baseEnv.PATH ?? ''}`;
       }
@@ -418,9 +429,10 @@ export async function runReleaseGate(
         try {
           const { runScenario } = await import('../cli/run-command.js');
           const stepPaths = sc.steps?.map((s) => resolve(projectRoot, interpolate(s, scVars)));
+          // Gate execution forces Strict for every scenario, even if the spec says strict: false.
           const result = await runScenario(manifestPath, featurePath, evidenceDir, undefined, false, {
             ...(stepPaths ? { stepPaths } : {}),
-            strict: sc.strict,
+            strict: true,
           });
           const status = result.status === 'passed' ? 'passed' : result.status === 'blocked' ? 'blocked' : result.status === 'coverage_gap' ? 'coverage_gap' : 'failed';
           scenarioResults.push({
