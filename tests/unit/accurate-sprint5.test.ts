@@ -184,4 +184,34 @@ describe('B5 statesEqual default comparison', () => {
     circular.self = circular;
     expect(statesEqual(circular, {})).toBe(false);
   });
+
+  it('fails closed in runApiFuzz when zero tests are executed', async () => {
+    const { runApiFuzz } = await import('../../src/adapters/api-fuzzer.js');
+    const res = await runApiFuzz({
+      schemaUrl: 'http://localhost/openapi.json',
+      baseUrl: 'http://localhost',
+      runner: async () => ({ exitCode: 0, stdout: JSON.stringify({ summary: { total: 0, failed: 0 } }) }),
+    });
+    expect(res.status).toBe('coverage_gap');
+  });
+
+  it('tracks steps and catches abstract() rejection in parallel exploreStateModel', async () => {
+    const fc = await import('fast-check');
+    const { exploreStateModel } = await import('../../src/pbt/state-explorer.js');
+    const res = await exploreStateModel({
+      model: { initial: 's0', transition: (s) => s },
+      sut: {
+        init: async () => {},
+        apply: async () => {},
+        abstract: async () => { throw new Error('sut down'); },
+      },
+      eventArb: fc.constant('tick'),
+      eventName: (e) => e,
+      stateName: (s) => s,
+      options: { maxCommands: 2, numRuns: 2, parallel: true },
+    });
+    expect(res.status).toBe('failed');
+    expect(res.stats.steps).toBeGreaterThan(0);
+    expect(res.counterexample?.error).toContain('sut down');
+  });
 });

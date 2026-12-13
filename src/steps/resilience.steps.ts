@@ -75,12 +75,14 @@ Then('at most 1 concurrent request succeeded with write and invariant {string} h
       throw new OfficialStatusError('failed', `double-submit detected: ${last.succeededWrites} of ${last.total} concurrent writes succeeded`);
     }
     const declared = this.manifestSnapshot().invariants?.some((item) => item.id === invariantId) ?? false;
-    if (declared) {
-      const results = await this.ensureInvariants();
-      if (!results.filter((r) => r.id === invariantId).every((r) => r.passed)) {
-        throw new OfficialStatusError('failed', `invariant ${invariantId} does not hold`);
-      }
+    if (!declared) {
+      throw new OfficialStatusError('blocked', `unknown invariant "${invariantId}" is not declared in manifest`);
     }
+    const results = await this.ensureInvariants();
+    if (!results.filter((r) => r.id === invariantId).every((r) => r.passed)) {
+      throw new OfficialStatusError('failed', `invariant ${invariantId} does not hold`);
+    }
+    this.proofsRun += 1;
   });
 });
 

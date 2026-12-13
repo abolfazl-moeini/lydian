@@ -109,6 +109,7 @@ export async function exploreStateModel<S, E>(args: {
       return postOk ? null : { failedAt: index, expected, actual, ...(error ? { error } : {}), history };
     };
     if (options.parallel) {
+      stats.steps += sequence.length;
       const settled = await Promise.all(sequence.map(async (event, index) => {
         countEvent(event);
         try {
@@ -118,13 +119,20 @@ export async function exploreStateModel<S, E>(args: {
         return null;
       }));
       void settled;
-      const actual = await args.sut.abstract();
       let expectedFinal = args.model.initial;
       for (const event of sequence) {
         expectedFinal = args.model.transition(expectedFinal, event) ?? expectedFinal;
       }
+      let actual: S;
+      try {
+        actual = await args.sut.abstract();
+      } catch (caught) {
+        const error = caught instanceof Error ? caught.message : String(caught);
+        return { failedAt: Math.max(0, sequence.length - 1), expected: expectedFinal, actual: modelState, error, history };
+      }
+      history.push({ eventIndex: Math.max(0, sequence.length - 1), expected: expectedFinal, actual });
       if (!statesEqual(actual, expectedFinal)) {
-        return { failedAt: sequence.length - 1, expected: expectedFinal, actual, history };
+        return { failedAt: Math.max(0, sequence.length - 1), expected: expectedFinal, actual, history };
       }
       return null;
     }

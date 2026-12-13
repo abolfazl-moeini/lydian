@@ -64,6 +64,9 @@ export async function runApiFuzz(args: {
     if (parsed.failures > 0 || exitCode !== 0) {
       return { status: 'failed', failures: parsed.failures, total: parsed.total, detail: `schemathesis exit=${exitCode}` };
     }
+    if (parsed.total === 0) {
+      return { status: 'coverage_gap', failures: 0, total: 0, detail: 'schemathesis executed zero tests' };
+    }
     return { status: 'passed', failures: 0, total: parsed.total, detail: 'ok' };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
