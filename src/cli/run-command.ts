@@ -1,15 +1,17 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { loadManifest, type AppManifest } from '../core/manifest.js';
+import { targetBaseUrl } from '../core/invariants.js';
 import { EvidenceBundler } from '../evidence/bundler.js';
 import { RUN_STATUSES, RunSummarySchema, defectFingerprint, type RunStatus } from '../core/status.js';
 import { reconfirmFailures } from '../core/reconfirm.js';
 import { executeAttempt, type ScenarioExecutor } from './attempt.js';
 import type { RunStatusFile } from '../core/run-status-file.js';
 import { parseAsfReport, type AsfReport } from '../integrations/asf-report.js';
+import { renderEvidenceHtmlReportFromDir } from '../evidence/html-report.js';
 import {
   EXECUTION_POLICY_ENV,
   resolveExecutionPolicy,
@@ -44,12 +46,17 @@ export async function runScenario(
   out = 'evidence',
   executor?: ScenarioExecutor,
   reconfirm = false,
-  options: { stepPaths?: string[]; strict?: boolean; policy?: ExecutionPolicyInput } = {},
+  options: { stepPaths?: string[]; strict?: boolean; tags?: string | undefined; checkFlaky?: boolean; policy?: ExecutionPolicyInput & { visionProfileId?: string; visionModel?: string } } = {},
 ): Promise<RunResult> {
   const executionPolicy: ExecutionPolicy = resolveExecutionPolicy({
     ...(options.policy?.mode ? { mode: options.policy.mode } : {}),
-    strict: options.strict ?? false,
+    strict: Boolean(options.strict || options.policy?.strict),
+    releaseGate: Boolean(options.policy?.releaseGate || process.env.LYDIAN_RELEASE_GATE === '1'),
     allowCloudVision: options.policy?.allowCloudVision ?? false,
+    ...(options.policy?.visualAudit !== undefined ? { visualAudit: options.policy.visualAudit } : {}),
+    onFailureVision: options.policy?.onFailureVision ?? false,
+    visualOnDiff: options.policy?.visualOnDiff ?? false,
+    ...(options.policy?.visualBaseline ? { visualBaseline: resolve(options.policy.visualBaseline) } : {}),
   });
   const runId = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '').replace('T', '-')}-${randomUUID().slice(0, 4)}`;
   const correlationId = `e2e-${randomUUID()}`;
@@ -66,8 +73,6 @@ export async function runScenario(
   } catch (error) {
     return blockedRun(bundle, runId, correlationId, startedAt, featurePath, `Invalid manifest: ${error instanceof Error ? error.message : String(error)}`, executionPolicy.mode);
   }
-  const webTarget = Object.values(manifest.targets).find((item) => item.type === 'web');
-  const baseUrl = webTarget?.type === 'web' ? webTarget.base_url : undefined;
   const heartbeat = setInterval(() => {
     void bundle.appendTelemetry({ run_id: runId, event: 'heartbeat', step_id: 'run', status: 'not_attempted' });
   }, 15_000);
@@ -84,27 +89,17 @@ export async function runScenario(
       return { status: 'blocked', output: `Missing feature: ${error instanceof Error ? error.message : String(error)}` };
     }
 
-    const prevReport = process.env.LYDIAN_RUNTIME_REPORT;
-    const prevEvidence = process.env.LYDIAN_EVIDENCE_DIR;
-    const prevCorrelation = process.env.LYDIAN_CORRELATION_ID;
-    const prevPolicy = process.env[EXECUTION_POLICY_ENV];
-    process.env.LYDIAN_RUNTIME_REPORT = reportPath;
-    process.env.LYDIAN_EVIDENCE_DIR = evidenceDir;
-    process.env.LYDIAN_CORRELATION_ID = correlationId;
-    process.env[EXECUTION_POLICY_ENV] = serializeExecutionPolicy(executionPolicy);
-    let attemptResult;
-    try {
-      attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor, options.stepPaths);
-    } finally {
-      if (prevReport === undefined) delete process.env.LYDIAN_RUNTIME_REPORT;
-      else process.env.LYDIAN_RUNTIME_REPORT = prevReport;
-      if (prevEvidence === undefined) delete process.env.LYDIAN_EVIDENCE_DIR;
-      else process.env.LYDIAN_EVIDENCE_DIR = prevEvidence;
-      if (prevCorrelation === undefined) delete process.env.LYDIAN_CORRELATION_ID;
-      else process.env.LYDIAN_CORRELATION_ID = prevCorrelation;
-      if (prevPolicy === undefined) delete process.env[EXECUTION_POLICY_ENV];
-      else process.env[EXECUTION_POLICY_ENV] = prevPolicy;
-    }
+    const attemptEnv: NodeJS.ProcessEnv = {
+      LYDIAN_RUNTIME_REPORT: reportPath,
+      LYDIAN_EVIDENCE_DIR: evidenceDir,
+      LYDIAN_CORRELATION_ID: correlationId,
+      [EXECUTION_POLICY_ENV]: serializeExecutionPolicy(executionPolicy),
+      LYDIAN_VISION_PROFILE: executionPolicy.visionAccess !== 'disabled' || executionPolicy.onFailureVision
+        ? options.policy?.visionProfileId : undefined,
+      LYDIAN_VISION_MODEL: executionPolicy.visionAccess !== 'disabled' || executionPolicy.onFailureVision
+        ? options.policy?.visionModel : undefined,
+    };
+    const attemptResult = await executeAttempt(evidenceDir, attemptNum, manifestPath, featurePath, executor, options.stepPaths, attemptEnv, options.tags);
 
     let rawReport: unknown;
     let hasReportFile = false;
@@ -144,6 +139,16 @@ export async function runScenario(
   let runtimeReport: AsfReport | undefined;
   let statusFile: RunStatusFile | undefined;
   let fingerprint: string | undefined;
+  const prepareConfirmation = async () => {
+    // The Cucumber Before hook resets subprocess runs. In-process executors
+    // retain their existing parent-managed reset between attempts.
+    if (executor && manifest.reset_before_run !== false) {
+      await executeReset(manifest.reset_hook, targetBaseUrl(manifest), {
+        project: manifest.project,
+        manifestPath: resolve(manifestPath),
+      });
+    }
+  };
   try {
     const attempt = await execute(1);
     status = attempt.status;
@@ -153,20 +158,20 @@ export async function runScenario(
     if (status === 'failed') {
       fingerprint = defectFingerprint({ feature: featurePath, output: normalizeForFingerprint(output), report: runtimeReport ?? null });
     }
-    if (reconfirm && status === 'failed' && fingerprint) {
+    if ((reconfirm || options.checkFlaky) && status === 'failed' && fingerprint) {
       try {
         const reconfirmed = await reconfirmFailures(
           fingerprint,
-          () => executeReset(manifest.reset_hook, baseUrl, {
-            project: manifest.project,
-            manifestPath: resolve(manifestPath),
-          }),
+          prepareConfirmation,
           async () => {
             const confirmation = await execute(2);
             runtimeReport = confirmation.runtimeReport ?? runtimeReport;
             statusFile = confirmation.statusFile ?? statusFile;
             if (confirmation.status === 'passed') return 'passed';
-            if (confirmation.status !== 'failed') throw new Error(`Reconfirmation ended with ${confirmation.status}`);
+            if (confirmation.status !== 'failed') {
+              if (options.checkFlaky) return `status:${confirmation.status}`;
+              throw new Error(`Reconfirmation ended with ${confirmation.status}`);
+            }
             return defectFingerprint({ feature: featurePath, output: normalizeForFingerprint(confirmation.output), report: confirmation.runtimeReport ?? null });
           },
         );
@@ -175,6 +180,20 @@ export async function runScenario(
       } catch (error) {
         status = 'blocked';
         output += `\nIndependent confirmation blocked: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    } else if (options.checkFlaky && status === 'passed') {
+      try {
+        await prepareConfirmation();
+        const confirmation = await execute(2);
+        if (confirmation.status !== 'passed') {
+          status = 'inconclusive';
+          runtimeReport = confirmation.runtimeReport;
+          statusFile = confirmation.statusFile;
+          output += `\nFlakiness check: first attempt passed, second reported ${confirmation.status}.\n${confirmation.output}`;
+        }
+      } catch (error) {
+        status = 'blocked';
+        output += `\nFlakiness check blocked: ${error instanceof Error ? error.message : String(error)}`;
       }
     }
   } finally {
@@ -190,6 +209,10 @@ export async function runScenario(
   const summary = { run_id: runId, mode: executionPolicy.mode, status, correlation_id: correlationId, feature_file: featurePath, started_at: startedAt, finished_at: finishedAt, counts, defects };
   RunSummarySchema.parse(summary);
   await bundle.writeJson('summary.json', summary);
+  try {
+    const html = await renderEvidenceHtmlReportFromDir(evidenceDir);
+    await writeFile(join(evidenceDir, 'report.html'), html, { mode: 0o600, flag: 'wx' });
+  } catch { /* report.html is best-effort evidence rendering */ }
   if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
   if (runtimeReport) await bundle.writeJson('verify-report.json', runtimeReport);
   await bundle.appendTelemetry({ run_id: runId, event: 'run_end', step_id: '', status });
@@ -233,6 +256,10 @@ async function blockedRun(
   };
   RunSummarySchema.parse(summary);
   await bundle.writeJson('summary.json', summary);
+  try {
+    const html = await renderEvidenceHtmlReportFromDir(bundle.directory);
+    await writeFile(join(bundle.directory, 'report.html'), html, { mode: 0o600, flag: 'wx' });
+  } catch { /* report.html is best-effort evidence rendering */ }
   if (output) await bundle.writeStepEvidence('run', { 'runner.log': output });
   await bundle.appendTelemetry({ run_id: runId, event: 'run_end', step_id: '', status });
   return { exitCode: 2, status, runId, output };

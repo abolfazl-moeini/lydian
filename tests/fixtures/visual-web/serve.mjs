@@ -45,6 +45,7 @@ iframe{position:fixed;left:24px;top:200px;width:220px;height:70px}
 </main>
 <div id="modal" class="">Modal</div>
 <iframe title="canary-frame" srcdoc="CANARY-IFRAME-TEXT"></iframe>
+<canvas id="chart-canvas" width="300" height="120" style="position:fixed;left:24px;top:300px;width:300px;height:120px;background:#eee"></canvas>
 <script>
 let selectedId='';
 document.querySelector('#login').onclick=async()=>{await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:document.querySelector('#role').value})})};
@@ -52,6 +53,7 @@ async function refresh(){const r=await fetch('/api/items');const items=await r.j
 document.querySelector('#create').onclick=async()=>{await fetch('/api/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:document.querySelector('#title').value})});await refresh()};
 document.querySelector('#approve-btn').onclick=async()=>{await fetch('/api/items/'+selectedId+'/approve',{method:'POST'});await refresh()};
 refresh();
+try{const c=document.querySelector('#chart-canvas');const x=c.getContext('2d');x.fillStyle='#c00';x.fillRect(10,10,60,100);x.fillRect(90,40,60,70);}catch(e){}
 </script></body></html>`;
 }
 

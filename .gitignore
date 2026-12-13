@@ -11,3 +11,6 @@ coverage/
 *.log
 npm-debug.log*
 .DS_Store
+scripts/visual-benchmark/*-results/
+scripts/visual-benchmark/manual-results/
+/release-artifacts/

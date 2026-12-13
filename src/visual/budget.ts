@@ -39,6 +39,20 @@ export function estimateRequestCostMicrousd(args: {
   return Math.ceil((inputTokens * inputMicrousdPer1m) / 1_000_000) + Math.ceil((outputTokens * outputMicrousdPer1m) / 1_000_000);
 }
 
+/** Actual cost from reported usage tokens at profile rates (microUSD, integer). */
+export function estimateActualCostMicrousd(
+  usage: { promptTokens?: number; completionTokens?: number; reasoningTokens?: number },
+  rates: MoneyRates,
+): number {
+  const { inputMicrousdPer1m, outputMicrousdPer1m } = rates;
+  if (inputMicrousdPer1m === undefined || outputMicrousdPer1m === undefined) {
+    throw new VisionBudgetError('unknown_rate', 'price rates are unknown for this provider profile');
+  }
+  const prompt = usage.promptTokens ?? 0;
+  const completion = usage.completionTokens ?? usage.reasoningTokens ?? 0;
+  return Math.ceil((prompt * inputMicrousdPer1m) / 1_000_000) + Math.ceil((completion * outputMicrousdPer1m) / 1_000_000);
+}
+
 export interface Reservation { readonly id: number; readonly estimatedMicrousd: number; settled: boolean }
 
 export interface BudgetSnapshot {

@@ -3,6 +3,15 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { parse as parseYaml } from 'yaml';
+import {
+  PROVIDER_PRESETS,
+  VisionConfigError,
+  validateApiKeyEnvName,
+  validateProviderDestination,
+  type ProviderPresetKind,
+} from './provider-registry.js';
+
+export { VisionConfigError } from './provider-registry.js';
 
 // Schema for the optional `visual_grounding` manifest block. `.strict()` blocks
 // allow_in_strict, free URLs, tokens, env-var names and cache paths chosen by a manifest/PR.
@@ -14,7 +23,7 @@ const limitsSchema = z.object({
   run_timeout_ms: z.number().int().positive().max(600_000).optional(),
 }).strict();
 
-export const ProviderKindSchema = z.enum(['nvidia', 'openrouter', 'local']);
+export const ProviderKindSchema = z.enum(['nvidia', 'openrouter', 'openai', 'gemini', 'together', 'fireworks', 'groq', 'openai_compatible', 'local']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
 const triggerSchema = z.union([
@@ -22,6 +31,7 @@ const triggerSchema = z.union([
   z.literal('429'),
   z.literal('5xx'),
   z.literal('timeout'),
+  z.literal('incomplete_response'),
 ]);
 
 export const providerSelectorSchema = z.object({
@@ -41,6 +51,7 @@ export const visualGroundingManifestSchema = z.object({
   providers: z.object({
     primary: providerSelectorSchema.optional(),
     fallback: providerSelectorSchema.optional(),
+    chain: z.array(providerSelectorSchema).min(1).max(8).optional(),
   }).strict().optional(),
   limits: limitsSchema.optional(),
 }).strict();
@@ -71,6 +82,15 @@ export function effectiveLimits(manifestLimits?: VisualLimits, profileLimits?: V
   };
 }
 
+const modelOptionsSchema = z.object({
+  structured_output: z.enum(['json_schema', 'json_object', 'prompt_json']).optional(),
+  response_adapter: idString.optional(),
+  coordinate_space: z.enum(['norm_1000', 'norm_1000_yx', 'norm_0_1', 'pixel']).optional(),
+  max_output_tokens: z.number().int().positive().max(65536).optional(),
+  reasoning_budget: z.number().int().nonnegative().max(65536).optional(),
+}).strict();
+export type OperatorModelOptions = z.infer<typeof modelOptionsSchema>;
+
 // Operator-owned config (~/.config/lydian/vision.yaml, outside the checkout).
 // This file may name base URLs, key env vars and prices; a manifest may not.
 const operatorProfileSchema = z.object({
@@ -82,8 +102,11 @@ const operatorProfileSchema = z.object({
   cost_per_1m_output_microusd: z.number().int().nonnegative().optional(),
   require_zdr: z.boolean().optional(),
   route_provider: idString.optional(),
+  allowed_models: z.array(idString).max(64).optional(),
+  model_options: modelOptionsSchema.optional(),
   limits: limitsSchema.optional(),
 }).strict();
+
 
 const captureProfileSchema = z.object({
   origin: z.string().url(),
@@ -92,9 +115,12 @@ const captureProfileSchema = z.object({
   allow_full_viewport: z.boolean().optional(),
   sensitive_selectors: z.array(z.string().min(1)).optional(),
   keep_selectors: z.array(z.string().min(1)).optional(),
+  allow_canvas_regions: z.array(z.string().min(1)).optional(),
 }).strict();
 
 export const operatorVisionConfigSchema = z.object({
+  schema_version: z.union([z.literal(1), z.literal(2)]).optional(),
+  default_chain: z.array(z.string().min(1)).max(16).optional(),
   profiles: z.record(z.string(), operatorProfileSchema).default({}),
   capture_profiles: z.record(z.string(), captureProfileSchema).default({}),
 }).strict();
@@ -102,13 +128,6 @@ export const operatorVisionConfigSchema = z.object({
 export type OperatorVisionConfig = z.infer<typeof operatorVisionConfigSchema>;
 export type OperatorVisionProfile = z.infer<typeof operatorProfileSchema>;
 export type OperatorCaptureProfile = z.infer<typeof captureProfileSchema>;
-
-export class VisionConfigError extends Error {
-  constructor(readonly code: string, message?: string) {
-    super(message ?? code);
-    this.name = 'VisionConfigError';
-  }
-}
 
 export function parseOperatorVisionConfig(raw: unknown): OperatorVisionConfig {
   const data = typeof raw === 'string' ? parseYaml(raw) : raw;
@@ -128,52 +147,24 @@ export async function loadOperatorVisionConfig(path = defaultOperatorConfigPath(
   }
 }
 
-// Fixed cloud destinations by provider name; operator profiles must match them.
-export const PROVIDER_DESTINATIONS: Record<Exclude<ProviderKind, 'local'>, string> = {
-  nvidia: 'https://integrate.api.nvidia.com/v1',
-  openrouter: 'https://openrouter.ai/api/v1',
-};
-export const PROVIDER_KEY_ENV: Record<Exclude<ProviderKind, 'local'>, string> = {
-  nvidia: 'NVIDIA_API_KEY',
-  openrouter: 'OPENROUTER_API_KEY',
-};
+// Fixed cloud destinations / expected key envs by provider name (from the preset registry).
+export const PROVIDER_DESTINATIONS: Partial<Record<ProviderKind, string>> = Object.fromEntries(
+  Object.entries(PROVIDER_PRESETS).filter(([, preset]) => preset.fixedBaseUrl).map(([kind, preset]) => [kind, preset.fixedBaseUrl]),
+);
+export const PROVIDER_KEY_ENV: Partial<Record<ProviderKind, string>> = Object.fromEntries(
+  Object.entries(PROVIDER_PRESETS).filter(([, preset]) => preset.expectedKeyEnv).map(([kind, preset]) => [kind, preset.expectedKeyEnv]),
+);
 
-function isLoopback(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
-}
-
-function isPrivateOrLinkLocal(hostname: string): boolean {
-  if (hostname.endsWith('.local') || hostname === '0.0.0.0') return true;
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!match) return false;
-  const a = Number(match[1]); const b = Number(match[2]);
-  if (a === 10 || a === 127) return a === 10;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  return false;
+export interface ResolvedModelOptions {
+  structuredOutput: 'json_schema' | 'json_object' | 'prompt_json';
+  responseAdapter: string;
+  coordinateSpace: 'norm_1000' | 'norm_1000_yx' | 'norm_0_1' | 'pixel';
+  maxOutputTokens: number;
+  reasoningBudget?: number;
 }
 
 export function validateProviderBaseUrl(provider: ProviderKind, baseUrl: string): void {
-  let url: URL;
-  try {
-    url = new URL(baseUrl);
-  } catch {
-    throw new VisionConfigError('invalid_base_url', 'provider base_url is not a URL');
-  }
-  const loopback = isLoopback(url.hostname);
-  if (isPrivateOrLinkLocal(url.hostname)) {
-    throw new VisionConfigError('destination_rejected', `provider destination ${url.hostname} is private or link-local`);
-  }
-  if (provider === 'local') {
-    if (!loopback) throw new VisionConfigError('destination_rejected', 'local provider must use a loopback endpoint');
-    return;
-  }
-  const expected = PROVIDER_DESTINATIONS[provider];
-  const normalized = baseUrl.replace(/\/+$/, '');
-  if (url.protocol !== 'https:' || normalized !== expected) {
-    throw new VisionConfigError('destination_rejected', `${provider} must use the fixed destination ${expected}`);
-  }
+  validateProviderDestination(provider as ProviderPresetKind, baseUrl);
 }
 
 export interface ResolvedVisionProvider {
@@ -188,6 +179,7 @@ export interface ResolvedVisionProvider {
   triggerOn: string[];
   rates: { inputMicrousdPer1m?: number; outputMicrousdPer1m?: number };
   limits: ResolvedVisionLimits;
+  modelOptions: ResolvedModelOptions;
 }
 
 function normalizeTriggers(raw: Array<z.infer<typeof triggerSchema>> | undefined): string[] {
@@ -195,6 +187,68 @@ function normalizeTriggers(raw: Array<z.infer<typeof triggerSchema>> | undefined
   const out = raw.map((value) => String(value));
   // any 5xx-family string collapses to the single '5xx' trigger class
   return [...new Set(out.map((value) => (/^5\d\d$/.test(value) ? '5xx' : value)))];
+}
+
+export function resolveModelOptions(
+  provider: ProviderKind,
+  profile: OperatorVisionProfile,
+): ResolvedModelOptions {
+  const preset = PROVIDER_PRESETS[provider as ProviderPresetKind];
+  const options = profile.model_options;
+  return {
+    structuredOutput: options?.structured_output ?? preset.defaultStructuredOutput,
+    responseAdapter: options?.response_adapter ?? preset.defaultResponseAdapter,
+    coordinateSpace: options?.coordinate_space ?? 'norm_1000',
+    maxOutputTokens: options?.max_output_tokens ?? 1024,
+    ...(options?.reasoning_budget !== undefined ? { reasoningBudget: options.reasoning_budget } : {}),
+  };
+}
+
+function resolveFromProfile(
+  profileId: string,
+  profile: OperatorVisionProfile,
+  selectorProvider: ProviderKind | undefined,
+  selectorModel: string | undefined,
+  triggerOn: string[],
+  limits: ResolvedVisionLimits,
+  role: 'primary' | 'fallback',
+): ResolvedVisionProvider {
+  if (selectorProvider !== undefined && profile.provider !== selectorProvider) {
+    throw new VisionConfigError('provider_mismatch', `profile "${profileId}" is ${profile.provider}, manifest selects ${selectorProvider}`);
+  }
+  validateProviderBaseUrl(profile.provider, profile.base_url);
+  const model = selectorModel ?? profile.default_model;
+  if (!model) throw new VisionConfigError('model_missing', `no model selected for profile "${profileId}"`);
+  if (profile.allowed_models && profile.allowed_models.length > 0 && !profile.allowed_models.includes(model)) {
+    throw new VisionConfigError('model_not_allowed', `model "${model}" is not in allowed_models for profile "${profileId}"`);
+  }
+  const preset = PROVIDER_PRESETS[profile.provider as ProviderPresetKind];
+  if (preset.expectedKeyEnv) {
+    if (profile.api_key_env !== preset.expectedKeyEnv) {
+      throw new VisionConfigError('key_env_rejected', `${profile.provider} keys must come from ${preset.expectedKeyEnv}`);
+    }
+  } else if (profile.provider !== 'local') {
+    if (!profile.api_key_env || !validateApiKeyEnvName(profile.api_key_env)) {
+      throw new VisionConfigError('key_env_rejected', `api_key_env for profile "${profileId}" must match /^[A-Z][A-Z0-9_]{2,63}_API_KEY$/`);
+    }
+  }
+  const rates: ResolvedVisionProvider['rates'] = {};
+  if (profile.cost_per_1m_input_microusd !== undefined) rates.inputMicrousdPer1m = profile.cost_per_1m_input_microusd;
+  if (profile.cost_per_1m_output_microusd !== undefined) rates.outputMicrousdPer1m = profile.cost_per_1m_output_microusd;
+  return {
+    role,
+    profileId,
+    provider: profile.provider,
+    model,
+    baseUrl: profile.base_url.replace(/\/+$/, ''),
+    ...(profile.api_key_env ? { apiKeyEnv: profile.api_key_env } : {}),
+    requireZdr: profile.require_zdr ?? false,
+    ...(profile.route_provider ? { routeProvider: profile.route_provider } : {}),
+    triggerOn,
+    rates,
+    limits,
+    modelOptions: resolveModelOptions(profile.provider, profile),
+  };
 }
 
 export function resolveProviderConfig(
@@ -206,34 +260,27 @@ export function resolveProviderConfig(
   if (!selector) throw new VisionConfigError('provider_not_selected', `manifest visual_grounding.providers.${role} is not configured`);
   const profile = operator.profiles[selector.profile_id];
   if (!profile) throw new VisionConfigError('profile_missing', `operator profile "${selector.profile_id}" not found`);
-  if (profile.provider !== selector.provider) {
-    throw new VisionConfigError('provider_mismatch', `profile "${selector.profile_id}" is ${profile.provider}, manifest selects ${selector.provider}`);
-  }
-  validateProviderBaseUrl(profile.provider, profile.base_url);
-  const model = selector.model ?? profile.default_model;
-  if (!model) throw new VisionConfigError('model_missing', `no model selected for profile "${selector.profile_id}"`);
-  if (profile.provider !== 'local') {
-    const expectedEnv = PROVIDER_KEY_ENV[profile.provider];
-    if (profile.api_key_env !== expectedEnv) {
-      throw new VisionConfigError('key_env_rejected', `${profile.provider} keys must come from ${expectedEnv}`);
-    }
-  }
-  const rates: ResolvedVisionProvider['rates'] = {};
-  if (profile.cost_per_1m_input_microusd !== undefined) rates.inputMicrousdPer1m = profile.cost_per_1m_input_microusd;
-  if (profile.cost_per_1m_output_microusd !== undefined) rates.outputMicrousdPer1m = profile.cost_per_1m_output_microusd;
-  return {
+  return resolveFromProfile(
+    selector.profile_id, profile, selector.provider, selector.model,
+    normalizeTriggers(selector.trigger_on),
+    effectiveLimits(manifestVg.limits, profile.limits),
     role,
-    profileId: selector.profile_id,
-    provider: profile.provider,
-    model,
-    baseUrl: profile.base_url.replace(/\/+$/, ''),
-    ...(profile.api_key_env ? { apiKeyEnv: profile.api_key_env } : {}),
-    requireZdr: profile.require_zdr ?? false,
-    ...(profile.route_provider ? { routeProvider: profile.route_provider } : {}),
-    triggerOn: normalizeTriggers(selector.trigger_on),
-    rates,
-    limits: effectiveLimits(manifestVg.limits, profile.limits),
-  };
+  );
+}
+
+/** Resolve a provider directly from an operator profile (CLI override / default chain). */
+export function resolveProviderByProfileId(
+  operator: OperatorVisionConfig,
+  profileId: string,
+  options: { model?: string; limits?: VisualLimits; role?: 'primary' | 'fallback' } = {},
+): ResolvedVisionProvider {
+  const profile = operator.profiles[profileId];
+  if (!profile) throw new VisionConfigError('profile_missing', `operator profile "${profileId}" not found`);
+  return resolveFromProfile(
+    profileId, profile, undefined, options.model, [],
+    effectiveLimits(options.limits, profile.limits),
+    options.role ?? 'primary',
+  );
 }
 
 export function readProviderApiKey(resolved: ResolvedVisionProvider, env: NodeJS.ProcessEnv = process.env): string | undefined {

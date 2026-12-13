@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import type { ActionResult, SessionConfig, SessionHandle, StateQuery, StepAction, StepEvidence, TargetAdapter } from '../core/adapter.js';
 import { resolveExtraHeaders } from './headers.js';
+import { captureVisualFrameWithPage, changedVisualPixels, type VisualCaptureSpec } from './visual-capture.js';
 
 interface WebSession { context: BrowserContext; page: Page; baseUrl: string; errors: string[]; network: Array<{ url: string; status: number; method: string }> }
 interface AdapterOptions {
@@ -219,48 +220,28 @@ export class WebPlaywrightAdapter implements TargetAdapter {
    * Limited internal frame capture for the visual pipeline: masks sensitive and
    * unknown-surface (iframe/canvas/video) elements inside Chromium, captures the
    * approved crop at css scale, and verifies frame stability around the shot.
+   * When keep selectors are given, everything outside them inside the crop is
+   * masked too; approved canvas regions can be unmasked via unmaskSelectors.
    */
   async captureVisualFrame(
     handle: SessionHandle,
-    spec: { crop: { x: number; y: number; width: number; height: number }; sensitiveSelectors?: string[]; unknownSelectors?: string[] },
-  ): Promise<{ png: Buffer; before: unknown; after: unknown; sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>; unknownRects: Array<{ x: number; y: number; width: number; height: number }> }> {
+    spec: VisualCaptureSpec,
+  ): Promise<{ png: Buffer; sentWidth: number; sentHeight: number; before: unknown; after: unknown; sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>; unknownRects: Array<{ x: number; y: number; width: number; height: number }>; keepRects: Array<{ x: number; y: number; width: number; height: number }> }> {
     const session = this.requireSession(handle);
-    const page = session.page;
     const before = await this.frameInfo(session);
-    const unknownSelectors = spec.unknownSelectors?.length ? spec.unknownSelectors : ['iframe', 'canvas', 'video'];
-    const rectsOf = async (selectors: string[]) => {
-      const regions = await page.evaluate((sels) => {
-        const out: Array<{ x: number; y: number; width: number; height: number }> = [];
-        for (const sel of sels) {
-          for (const element of Array.from(document.querySelectorAll(sel))) {
-            const rect = element.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) out.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-          }
-        }
-        return out;
-      }, selectors);
-      return regions;
-    };
-    const sensitiveRects = await rectsOf(spec.sensitiveSelectors ?? []);
-    const unknownRects = await rectsOf(unknownSelectors);
-    const maskHandles = [];
-    for (const selector of [...(spec.sensitiveSelectors ?? []), ...unknownSelectors]) {
-      const locator = page.locator(selector);
-      const count = await locator.count().catch(() => 0);
-      for (let i = 0; i < count; i += 1) {
-        const item = locator.nth(i);
-        if (await item.isVisible().catch(() => false)) maskHandles.push(item);
-      }
+    if (spec.expectedLocation && (before.origin !== spec.expectedLocation.origin || before.path !== spec.expectedLocation.path)) {
+      throw new Error('frame_unstable: approved page changed before visual capture');
     }
-    const png = await page.screenshot({
-      clip: spec.crop, scale: 'css', maskColor: '#ff00ff',
-      ...(maskHandles.length ? { mask: maskHandles } : {}),
-    });
+    const captured = await captureVisualFrameWithPage(session.page, spec);
     const after = await this.frameInfo(session);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
       throw new Error('frame_unstable: page changed during visual capture');
     }
-    return { png, before, after, sensitiveRects, unknownRects };
+    return { png: captured.png, sentWidth: captured.sentWidth, sentHeight: captured.sentHeight, before, after, sensitiveRects: captured.sensitiveRects, unknownRects: captured.unknownRects, keepRects: captured.keepRects };
+  }
+
+  async compareVisualBaseline(handle: SessionHandle, current: Uint8Array, baseline: Uint8Array): Promise<number> {
+    return changedVisualPixels(this.requireSession(handle).page, current, baseline);
   }
 
   private requireSession(handle: SessionHandle): WebSession {

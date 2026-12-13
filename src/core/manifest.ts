@@ -21,13 +21,39 @@ const targetSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('http'),
     base_url: z.string().url(),
+    openapi: z.string().min(1).optional(),
     ignore_https_errors: z.boolean().optional(),
     extra_headers_env: z.record(z.string(), z.string()).optional(),
   }).strict(),
 ]);
 
+const invariantSchema = z.object({
+  id: z.string().min(1),
+  target: z.string().optional(),
+  method: z.string().optional(),
+  path: z.string().optional(),
+  command: z.string().optional(),
+  expect_json: z.unknown().optional(),
+  expect_status: z.number().int().optional(),
+}).strict().superRefine((value, ctx) => {
+  if (!value.path && !value.command) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'invariant requires path or command' });
+  }
+});
+
+const seedProfileSchema = z.object({
+  name: z.string().min(1),
+  target: z.string().min(1),
+  method: z.string().optional(),
+  path: z.string().min(1),
+  body: z.unknown().optional(),
+}).strict();
+
 const manifestSchema = z.object({
   project: z.string().min(1), reset_hook: z.string().min(1),
+  reset_before_run: z.boolean().optional(),
+  invariants: z.array(invariantSchema).optional(),
+  seed_profiles: z.array(seedProfileSchema).optional(),
   targets: z.record(z.string(), targetSchema).refine((v) => Object.keys(v).length > 0),
   actors: z.record(z.string(), z.object({ role: z.string().min(1), allowed_targets: z.array(z.string()) }).strict()),
   visual_grounding: visualGroundingManifestSchema.optional(),
@@ -42,6 +68,12 @@ export function parseManifest(rawYaml: unknown): AppManifest {
     for (const targetId of actor.allowed_targets) {
       if (!manifest.targets[targetId]) throw new Error(`Actor "${actorId}" references unknown target "${targetId}"`);
     }
+  }
+  for (const targetId of [
+    ...(manifest.invariants ?? []).map((item) => item.target),
+    ...(manifest.seed_profiles ?? []).map((item) => item.target),
+  ].filter((value): value is string => Boolean(value))) {
+    if (!manifest.targets[targetId]) throw new Error(`manifest references unknown target "${targetId}"`);
   }
   for (const ref of manifest.visual_grounding?.capture_profiles ?? []) {
     const target = manifest.targets[ref.target];

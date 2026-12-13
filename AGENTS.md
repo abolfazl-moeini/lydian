@@ -50,3 +50,11 @@
 3. **Fail-Closed Release Gate:** In `release:gate` and `--strict` CI/ASF stages, zero tests collected, missing required scenario IDs, `skip`, `blocked`, or `coverage_gap` MUST fail the release.
 4. **No Local-Source Consumer Coupling:** Consumer repos must test against packaged/versioned artifacts of internal tools (`lydian`, `ui-level`, `figcp`, `asf-v6`), never absolute local `src/` paths.
 5. **Break the Review Echo Chamber:** Every bug fix or boundary change requires a behavior-level test that failed for the expected reason before the fix (Red-Green) and maps to a concrete scenario ID in review.
+
+## Accurate-Tests Guardrails (Maker ≠ Checker)
+
+- Specs first: non-trivial features start from `specs/<feature>.md` (Invariants + Negative Cases + Behavioral Obligations). Contradictions go to `CONFLICT_REPORT.md` + `blocked_conflict` — never silently "fix" a test.
+- Role firewall (enforced by `agent-harness-core` `pre_tool.py`): `test_designer` sessions cannot read `src/**`/`app/**` bodies; `implementer` sessions cannot write oracle paths (`specs/**`, `tests/acceptance/**`, `tests/hidden/**`, `features/**`, `release-gate.yaml`, CI/linter configs) or touch `tests/hidden/**`/`meta/**`. Unsigned/forged roles fail closed to `implementer`.
+- Evidence over green bars: every new test needs Red-on-HEAD proof, two clean consecutive runs (no hidden retry), clean Diff-Guard, and the independent `lydian` oracle (`--profile fast` in PRs; full ProofGate + invariants pre-release).
+- Vision stays advisory/exploratory only: `--strict` and `release:gate` must produce zero model requests even with warm caches, keys, or trigger flags set.
+- Full guardrail text: `/Users/moeini/Documents/ideas/accurate-tests/project_agents_guardrails.md` and `agent-harness-core` `AGENTS.md` / `docs/verify-loop.md`.

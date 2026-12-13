@@ -51,7 +51,14 @@ export function buildScenario(input: string, manifest: CompilerManifest, recorde
       ...(matchedTarget ? { target: matchedTarget } : {}),
     };
   });
-  const scenario: Scenario = { name: 'Compiled workflow', steps, lowConfidence: steps.some((step) => step.lowConfidence) };
+  // Recorder quarantine (B4): anything derived from raw recorder-extension
+  // events is unreviewed by construction — always @low-confidence so run-command
+  // blocks it until a human answers the questions and ProofGate can pass.
+  const fromRecording = recordedEvents.length > 0;
+  if (fromRecording) {
+    questions.push({ question: 'Recording-derived steps are quarantined as @low-confidence; confirm actor/intent for each step before execution.', step: 1 });
+  }
+  const scenario: Scenario = { name: 'Compiled workflow', steps, lowConfidence: fromRecording || steps.some((step) => step.lowConfidence) };
   return { scenario, questions, feature: emitFeature(scenario) };
 }
 

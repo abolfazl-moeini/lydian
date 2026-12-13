@@ -1,8 +1,8 @@
 schema_version: 1
 project: lydian
 artifact:
-  build_cmd: "mkdir -p {tmp}/pack && npm run build && npm pack --ignore-scripts --pack-destination {tmp}/pack"
-  path: "{tmp}/pack/*.tgz"
+  build_cmd: 'mkdir -p release-artifacts && mkdir "release-artifacts/$LYDIAN_BUILD_ID" && npm run build && npm pack --ignore-scripts --pack-destination "release-artifacts/$LYDIAN_BUILD_ID"'
+  path: "release-artifacts/{build_id}/*.tgz"
   build_id_env: "LYDIAN_BUILD_ID"
 clean_room:
   driver: "npm-tarball"
@@ -11,6 +11,7 @@ clean_room:
   teardown_cmd: "kill $(cat {tmp}/visual-server.pid) 2>/dev/null || true"
 preflight:
   require_clean_git: true
+  version_files: [package.json, package-lock.json]
 identity_probe:
   cmd: "lydian --version --json"
   json_field: "buildId"
@@ -49,4 +50,13 @@ scenarios:
     expect_exit: "non-zero"
     assert_json:
       status: "coverage_gap"
+    timeout_ms: 180000
+  - id: "VP-G01-vision-triggers-disabled-in-gate"
+    environment: "clean-temp-install"
+    kind: "negative"
+    cmd: "lydian run --strict --visual-on-failure --visual-audit --allow-cloud-vision --vision-profile nvidia-free --manifest {root}/manifests/visual-sandbox.manifest.yaml --feature {root}/features/visual-rule-violation.feature --out {tmp}/vp-g01"
+    expect_exit: "non-zero"
+    assert_json:
+      status: "failed"
+    assert_stdout_regex: "VG-GAP-1"
     timeout_ms: 180000

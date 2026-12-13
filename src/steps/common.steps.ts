@@ -25,6 +25,7 @@ Given('{word} is using web target {string}', async function (this: LydianWorld, 
     this.handles.set(key, handle.id);
     await adapter.navigate(handle, '/');
     await adapter.perform(handle, { type: 'select', selector: '#role', value: actor });
+    this.lastVisualContext = { actor, target, label: 'Sign in' };
     await adapter.perform(handle, { type: 'click', name: 'Sign in' });
     if (process.env.LYDIAN_EVIDENCE_DIR) {
       const evidence = await adapter.collectEvidence(handle, `${actor}-before`);
@@ -41,6 +42,7 @@ When('{word} creates item {string} through the UI', async function (this: Lydian
     const handle = this.session(actor, target);
     const adapter = this.adapter(target);
     await adapter.perform(handle, { type: 'fill', selector: '#title', value: title });
+    this.lastVisualContext = { actor, target, label: 'Create' };
     const result = await adapter.perform(handle, { type: 'click', name: 'Create' });
     if (result.status !== 'passed') throw new OfficialStatusError(result.status, `UI action failed: ${String(result.value)}`);
   });
@@ -52,6 +54,7 @@ When('{word} approves the first item through the UI', async function (this: Lydi
     const handle = this.session(actor, target);
     const adapter = this.adapter(target);
     await adapter.perform(handle, { type: 'reload' });
+    this.lastVisualContext = { actor, target, label: 'Approve selected' };
     const result = await adapter.perform(handle, { type: 'click', name: 'Approve selected' });
     if (result.status !== 'passed') throw new OfficialStatusError(result.status, `Approval action failed: ${String(result.value)}`);
   });
@@ -69,10 +72,11 @@ Then('{word} proves item {string} after reload at API path {string} and in {word
     const uiAfterReload = String(await adapter.queryState(primary, { type: 'text', text: item })).includes(item);
     const primaryEvidence = await adapter.collectEvidence(primary, 'proof');
     const networkClean = (primaryEvidence.network as Array<{ status: number }>).every((response) => response.status < 400) && (primaryEvidence.console as string[]).length === 0;
-    const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: apiPath, expected: item }) === true;
+    const apiMatches = await this.apiContainsIndependent(apiPath, item, primaryTarget);
     await secondaryAdapter.perform(secondary, { type: 'reload' });
     const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: item })).includes(item);
-    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
+    if (this.manifestSnapshot().invariants?.length) await this.ensureInvariants();
+    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches, invariantsClean: this.invariantsCleanValue() }, 'spec', { requireInvariants: Boolean(this.manifestSnapshot().invariants?.length) });
     this.assertions.push({ actor, stepId: 'proof', layers: result.layers });
     if (!result.passed) throw new OfficialStatusError('failed', `Four-layer proof failed: ${result.failedLayers.join(', ')}`);
     this.proofsRun += 1;
@@ -92,10 +96,11 @@ Then('{word} is denied approval for item {string} and {word} still sees it pendi
     const evidence = await adapter.collectEvidence(primary, 'denied-approval');
     const failures = evidence.network as Array<{ status: number }>;
     const networkClean = failures.some((response) => response.status === 403) && failures.every((response) => response.status < 400 || response.status === 403) && (evidence.console as string[]).length === 0;
-    const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: '/api/items?status=pending', expected: item }) === true;
+    const apiMatches = await this.apiContainsIndependent('/api/items?status=pending', item, primaryTarget);
     await secondaryAdapter.perform(secondary, { type: 'reload' });
     const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: item })).includes(item);
-    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
+    if (this.manifestSnapshot().invariants?.length) await this.ensureInvariants();
+    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches, invariantsClean: this.invariantsCleanValue() }, 'spec', { requireInvariants: Boolean(this.manifestSnapshot().invariants?.length) });
     this.assertions.push({ actor, stepId: 'denied-approval', layers: result.layers });
     if (!result.passed) throw new OfficialStatusError('failed', `Unauthorized approval proof failed: ${result.failedLayers.join(', ')}`);
     this.proofsRun += 1;
@@ -115,12 +120,39 @@ Then('{word} proves no blank item was created after reload and in {word} session
     const evidence = await adapter.collectEvidence(primary, 'empty-validation');
     const responses = evidence.network as Array<{ status: number }>;
     const networkClean = responses.some((response) => response.status === 422) && responses.every((response) => response.status < 400 || response.status === 422) && (evidence.console as string[]).length === 0;
-    const apiMatches = await adapter.queryState(primary, { type: 'api-contains', path: '/api/items?title=empty', expected: '[]' }) === true;
+    const apiMatches = await this.apiContainsIndependent('/api/items?title=empty', '[]', primaryTarget);
     await secondaryAdapter.perform(secondary, { type: 'reload' });
     const crossSessionMatches = String(await secondaryAdapter.queryState(secondary, { type: 'text', text: '[]' })).includes('[]');
-    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches }, 'spec');
+    if (this.manifestSnapshot().invariants?.length) await this.ensureInvariants();
+    const result = this.proofGate.verify({ uiAfterReload, networkClean, apiMatches, crossSessionMatches, invariantsClean: this.invariantsCleanValue() }, 'spec', { requireInvariants: Boolean(this.manifestSnapshot().invariants?.length) });
     this.assertions.push({ actor, stepId: 'empty-validation', layers: result.layers });
     if (!result.passed) throw new OfficialStatusError('failed', `Empty request validation proof failed: ${result.failedLayers.join(', ')}`);
+    this.proofsRun += 1;
+  });
+});
+
+Given('seed profile {string} is loaded', async function (this: LydianWorld, name: string) {
+  await this.step(async () => {
+    try {
+      await this.seedProfile(name);
+    } catch (error) {
+      throw new CoverageGapError(error instanceof Error ? error.message : String(error));
+    }
+  });
+});
+
+// Fast API-only proof for @api-fast scenarios (B2): independent request, counts
+// as a proof for the pass path so pure-API scenarios are not coverage gaps.
+When('{word} requests api path {string} and verifies it contains {string}', async function (this: LydianWorld, actor: string, path: string, expected: string) {
+  await this.step(async () => {
+    const target = this.actorTargets.get(actor) ?? Object.keys(this.manifestSnapshot().targets).find((id) => {
+      const t = this.manifestSnapshot().targets[id];
+      return t?.type === 'http' || t?.type === 'web';
+    });
+    if (!target) throw new CoverageGapError(`No http/web target for actor ${actor}`);
+    this.requireActor(actor, target);
+    const matches = await this.apiContainsIndependent(path, expected, target);
+    if (!matches) throw new OfficialStatusError('failed', `API independent check failed for ${path}`);
     this.proofsRun += 1;
   });
 });

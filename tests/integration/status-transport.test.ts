@@ -1,3 +1,9 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { runScenario } from '../../src/cli/run-command.js';
 import { describe, expect, it } from 'vitest';
 import { executeAttempt } from '../../src/cli/attempt.js';
 
@@ -56,5 +62,45 @@ describe('status transport', () => {
       throw new Error('fail');
     });
     expect(result.status).toBe('failed');
+  });
+});
+
+
+describe('Accurate Tests lifecycle regressions', () => {
+  it('ACCURATE-B1-FINAL-INVARIANT checks the actual final state after an earlier proof', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lydian-invariants-'));
+    try {
+      const state = join(dir, 'state');
+      const manifest = join(dir, 'app-manifest.yaml');
+      const feature = join(dir, 'invariants.feature');
+      const steps = join(dir, 'invariants.steps.mjs');
+      const cucumber = pathToFileURL(createRequire(import.meta.url).resolve('@cucumber/cucumber')).href;
+      await writeFile(state, 'clean');
+      await writeFile(manifest, JSON.stringify({
+        project: 'invariants', reset_hook: 'true',
+        targets: { api: { type: 'http', base_url: 'http://localhost' } },
+        actors: { actor: { role: 'actor', allowed_targets: ['api'] } },
+        invariants: [{ id: 'clean', command: `test "$(cat ${JSON.stringify(state)})" = clean` }],
+      }));
+      await writeFile(feature, 'Feature: final state\n  Scenario: later write breaks invariant\n    Given the state is proved clean\n    When a later write dirties the state\n');
+      await writeFile(steps, `
+import { Given, When } from ${JSON.stringify(cucumber)};
+import { writeFile } from 'node:fs/promises';
+Given('the state is proved clean', async function () {
+  const [result] = await this.ensureInvariants();
+  if (!result.passed) throw new Error('initial proof failed');
+  this.proofsRun++;
+  this.visited.add('/state');
+});
+When('a later write dirties the state', async function () {
+  await writeFile(${JSON.stringify(state)}, 'dirty');
+});`);
+      const result = await runScenario(manifest, feature, dir, undefined, false, { stepPaths: [steps], strict: true });
+      expect(result.status, result.output).toBe('failed');
+      const evidence = JSON.parse(await readFile(join(dir, result.runId, 'invariants.json'), 'utf8'));
+      expect(evidence.results).toEqual([expect.objectContaining({ id: 'clean', passed: false })]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

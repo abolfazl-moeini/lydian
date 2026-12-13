@@ -5,19 +5,34 @@ import { SharedTestContext } from '../core/context.js';
 import { ProofGate } from '../core/proof-gate.js';
 import { aggregateStatus, type RunStatus } from '../core/status.js';
 import { BlockedError, CoverageGapError, officialStatus } from '../core/errors.js';
-import { writeRunStatusFile } from '../core/run-status-file.js';
+import { readRunStatusFile, writeRunStatusFile } from '../core/run-status-file.js';
 import { parseManifest, type AppManifest } from '../core/manifest.js';
 import type { SessionHandle, TargetAdapter } from '../core/adapter.js';
 import { createRegistry } from '../adapters/factory.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { redactSecrets } from '../evidence/redact.js';
 import { EvidenceBundler } from '../evidence/bundler.js';
 import { boundReportErrors, boundReportRoutes } from './report-bounds.js';
 import { getBuildInfo } from '../core/build-info.js';
-import { EXECUTION_POLICY_ENV, parseExecutionPolicyEnv, type ExecutionPolicy } from '../visual/policy.js';
-import { parseVisualAudit, type VisualAudit } from '../visual/rules.js';
+import { EXECUTION_POLICY_ENV, assertVisionExploratory, assertVisionForOnFailure, parseExecutionPolicyEnv, type ExecutionPolicy } from '../visual/policy.js';
+import { buildVisualAudit, parseVisualAudit, type RuleFinding, type VisualAudit } from '../visual/rules.js';
+import { normalizedBBoxToCss, type Rect, type ViewportSize } from '../visual/geometry.js';
+import { assertCaptureAllowed, loadOperatorVisionConfig, VisionConfigError, type OperatorVisionConfig } from '../visual/config.js';
+import { buildSanitizedFrame, FrameRejectedError } from '../visual/frame.js';
+import { createVisionProvider, type VisionProviderOverride } from '../visual/factory.js';
+import { classifyFailureDiagnosis, FAILURE_BLOCKER_QUESTIONS } from '../visual/failure-diagnoser.js';
+import { WebPlaywrightAdapter } from '../adapters/web-playwright.js';
+import { runInvariants, runSeedProfile, targetBaseUrl, type InvariantResult } from '../core/invariants.js';
+
+const execFileAsync = promisify(execFile);
+import type { VisionProvider } from '../visual/provider.js';
+
+// A Cucumber child can execute multiple scenarios for the same attempt.
+let attemptVision: { id: string; provider: VisionProvider } | undefined;
 
 export class LydianWorld extends World {
   readonly context = new SharedTestContext(process.env.LYDIAN_CORRELATION_ID);
@@ -29,6 +44,12 @@ export class LydianWorld extends World {
   readonly assertions: Array<{ actor: string; stepId: string; layers: Record<string, boolean> }> = [];
   readonly failures: Array<{ status: RunStatus; message: string }> = [];
   proofsRun = 0;
+  /** Last web action context recorded by steps; used by on-failure diagnosis. */
+  lastVisualContext: { actor: string; target: string; label: string; selector?: string } | undefined;
+  /** Set by the @visual Before hook in visual.steps.ts. */
+  visualTagged = false;
+  /** Last double-submit batch recorded by resilience.steps.ts. */
+  lastConcurrent: { total: number; statuses: number[]; succeededWrites: number } | undefined;
   private lifecycleFinalized = false;
   private registryCache: AdapterRegistry | undefined;
   private manifestCache: AppManifest | undefined;
@@ -47,6 +68,67 @@ export class LydianWorld extends World {
     if (!evidenceDir) return;
     const validated = parseVisualAudit(audit);
     await EvidenceBundler.forDirectory(evidenceDir).writeStepEvidence(stepId, { 'visual-audit.json': validated });
+  }
+
+  private invariantResults: InvariantResult[] | undefined;
+  /** Evaluate invariants against the state at the current proof step. */
+  async ensureInvariants(): Promise<InvariantResult[]> {
+    const results = await runInvariants(this.manifest());
+    this.invariantResults = results;
+    for (const result of results) {
+      if (!result.passed) {
+        this.failures.push({ status: 'failed', message: `invariant ${result.id} failed: ${result.detail}` });
+      }
+    }
+    return results;
+  }
+
+  invariantsCleanValue(): boolean | undefined {
+    const manifest = this.manifest();
+    if (!manifest.invariants?.length) return undefined;
+    if (!this.invariantResults) return false;
+    return this.invariantResults.every((result) => result.passed);
+  }
+
+  /** POST/JSON containment check with a fresh, session-independent request. */
+  async apiContainsIndependent(path: string, expected: string, targetId?: string): Promise<boolean> {
+    const manifest = this.manifest();
+    const baseUrl = targetBaseUrl(manifest, targetId);
+    if (!baseUrl) throw new BlockedError(`No base_url for independent API check (target ${targetId ?? 'default'})`);
+    const url = path.startsWith('http') ? path : new URL(path, baseUrl).toString();
+    const response = await fetch(url, { headers: { 'X-E2E-Correlation-ID': this.context.correlationId } });
+    const text = await response.text();
+    return response.ok && text.includes(expected);
+  }
+
+  async seedProfile(name: string): Promise<void> {
+    await runSeedProfile(this.manifest(), name);
+  }
+
+  /**
+   * Before-hook environment reset (B1): runs the manifest reset_hook before the
+   * scenario so failures leave the environment dirty for debugging afterwards.
+   * Skipped entirely when reset_before_run is false.
+   */
+  async resetEnvironment(): Promise<void> {
+    const manifest = this.manifest();
+    if (manifest.reset_before_run === false) return;
+    const hook = manifest.reset_hook;
+    const baseUrl = targetBaseUrl(manifest);
+    const post = /^POST\s+(\S+)$/.exec(hook);
+    if (post && baseUrl) {
+      const response = await fetch(new URL(post[1]!, baseUrl), { method: 'POST' });
+      if (!response.ok) throw new BlockedError(`reset_hook failed with HTTP ${response.status}`);
+      return;
+    }
+    await execFileAsync('sh', ['-lc', hook], {
+      env: {
+        ...process.env,
+        LYDIAN_PROJECT: manifest.project,
+        LYDIAN_BASE_URL: baseUrl ?? '',
+        LYDIAN_MANIFEST: process.env.LYDIAN_MANIFEST ?? '',
+      },
+    });
   }
 
   async writeMaskedPng(stepId: string, bytes: Uint8Array): Promise<void> {
@@ -80,6 +162,7 @@ export class LydianWorld extends World {
   }
 
   async step<T>(fn: () => Promise<T>): Promise<T> {
+    this.lastVisualContext = undefined;
     try {
       if (this.configError) throw new BlockedError(this.configError);
       if (!process.env.LYDIAN_MANIFEST) throw new BlockedError('LYDIAN_MANIFEST is required');
@@ -99,7 +182,8 @@ export class LydianWorld extends World {
       status = 'coverage_gap';
       this.failures.push({ status, message: 'No proofs were executed' });
     }
-    await writeRunStatusFile(statusPath, { status, steps: [] });
+    const earlier = await readRunStatusFile(statusPath);
+    await writeRunStatusFile(statusPath, { status: earlier ? aggregateStatus([earlier.status, status]) : status, steps: [] });
   }
 
   adapter(targetId: string): TargetAdapter {
@@ -232,10 +316,151 @@ export class LydianWorld extends World {
     }
   }
 
+  visionProvider(operator: OperatorVisionConfig, purpose: 'audit' | 'on-failure'): VisionProvider {
+    const policy = this.executionPolicy();
+    if (purpose === 'on-failure') assertVisionForOnFailure(policy);
+    else assertVisionExploratory(policy);
+    const attemptId = process.env.LYDIAN_STATUS_PATH;
+    if (attemptId && attemptVision?.id === attemptId) return attemptVision.provider;
+    const override = this.visionOverrideFromEnv();
+    const { provider } = createVisionProvider({
+      policy, manifestVg: this.manifest().visual_grounding, operator, purpose,
+      ...(override ? { profileOverride: override } : {}),
+    });
+    if (attemptId) attemptVision = { id: attemptId, provider };
+    return provider;
+  }
+
+  /** Operator-selected vision profile/model carried via runner env (never from manifest). */
+  visionOverrideFromEnv(): VisionProviderOverride | undefined {
+    const profileId = process.env.LYDIAN_VISION_PROFILE?.trim();
+    if (!profileId) return undefined;
+    const model = process.env.LYDIAN_VISION_MODEL?.trim();
+    return { profileId, ...(model ? { model } : {}) };
+  }
+
+  /**
+   * Read-only on-failure vision diagnosis: after the failure verdict is already
+   * locked, localize the failed target + standard blockers on a masked frame and
+   * record the deterministic cause as advisory evidence. Never touches failures,
+   * proofsRun, status or fingerprints; every error path degrades to silence.
+   */
+  async diagnoseOnFailure(): Promise<void> {
+    try {
+      if (!this.failures.some((failure) => failure.status === 'failed') || !this.lastVisualContext) return;
+      const policy = this.executionPolicy();
+      assertVisionForOnFailure(policy);
+      const { actor, target, label, selector } = this.lastVisualContext;
+      const manifest = this.manifest();
+      const adapter = this.adapter(target);
+      if (!(adapter instanceof WebPlaywrightAdapter)) return;
+      const handle = this.session(actor, target);
+      const stepId = `${actor}-visual-failure`;
+      const fallbackViewport: ViewportSize = { width: 1280, height: 720 };
+      const scenarioId = (/^[A-Za-z0-9]/.test(manifest.project) ? manifest.project : `project-${manifest.project}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64);
+      const writeFinding = async (viewport: ViewportSize, finding: RuleFinding) => {
+        await this.writeVisualAudit(stepId, buildVisualAudit({
+          scenarioId, ruleId: 'failure-diagnosis', actor, target, viewport,
+          source: 'vision', level: 'advisory', findings: [finding],
+        }));
+      };
+      const inconclusive = async (viewport: ViewportSize, reasonCode: string) => {
+        await writeFinding(viewport, { rule_id: 'failure-diagnosis', kind: 'failure-diagnosis', metric: 'located', value: 0, outcome: 'advisory', reason_code: reasonCode });
+      };
+
+      let operator;
+      let captureProfile;
+      try {
+        operator = await loadOperatorVisionConfig();
+        captureProfile = assertCaptureAllowed(manifest.visual_grounding, operator, target);
+      } catch (error) {
+        await inconclusive(fallbackViewport, error instanceof VisionConfigError ? error.code.replace(/[^a-z0-9_]/g, '_') : 'config_invalid');
+        return;
+      }
+      const frameInfo = (await adapter.queryState(handle, { type: 'visual-frame-info' })) as { origin: string; path: string; viewport: ViewportSize };
+      const viewport = frameInfo.viewport;
+      if (frameInfo.origin !== new URL(captureProfile.origin).origin || !frameInfo.path.startsWith(captureProfile.path_prefix ?? '/')) {
+        await inconclusive(viewport, 'origin_not_approved');
+        return;
+      }
+      const crop: Rect = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      const questions = [{ id: 'target', label: /(@|https?:\/\/)/.test(label) || label.length > 80 ? 'the failed UI control' : label }, ...FAILURE_BLOCKER_QUESTIONS.map((q) => ({ id: q.id, label: q.label }))];
+      let frame;
+      try {
+        const capture = await adapter.captureVisualFrame(handle, {
+          expectedLocation: frameInfo,
+          crop,
+          ...(captureProfile.sensitive_selectors ? { sensitiveSelectors: captureProfile.sensitive_selectors } : {}),
+          ...(!captureProfile.allow_full_viewport ? { keepSelectors: captureProfile.keep_selectors ?? [] } : {}),
+        });
+        frame = buildSanitizedFrame({ pngBytes: capture.png, viewport, crop, questions });
+      } catch (error) {
+        await inconclusive(viewport, error instanceof FrameRejectedError ? error.code.replace(/[^a-z0-9_]/g, '_') : 'frame_unstable');
+        return;
+      }
+      await this.writeMaskedPng(stepId, frame.bytes).catch(() => {});
+      let provider;
+      try {
+        provider = this.visionProvider(operator, 'on-failure');
+      } catch (error) {
+        await inconclusive(viewport, error instanceof VisionConfigError ? error.code.replace(/[^a-z0-9_]/g, '_') : 'config_invalid');
+        return;
+      }
+      const outcome = await provider.locateBatch(frame, questions, {
+        project: manifest.project, environment: target, actor, target,
+      });
+      if (outcome.status !== 'ok') {
+        await inconclusive(viewport, outcome.reasonCode.replace(/[^a-z0-9_]/g, '_').slice(0, 32));
+        return;
+      }
+      const toCss = (bbox: readonly number[]): Rect => normalizedBBoxToCss(bbox, { width: frame.width, height: frame.height }, crop);
+      const targetResult = outcome.results.find((result) => result.id === 'target');
+      const blockers = FAILURE_BLOCKER_QUESTIONS.map((question) => {
+        const result = outcome.results.find((item) => item.id === question.id);
+        return {
+          id: question.id,
+          status: (result?.status ?? 'uncertain') as 'found' | 'not_found' | 'uncertain',
+          rect: result?.status === 'found' ? toCss(result.bbox) : null,
+        };
+      });
+      let hitTestBlocked: boolean | undefined;
+      if (selector) {
+        const hit = await adapter.queryState(handle, { type: 'hit-test', selector }).catch(() => undefined) as { found: boolean; blocked: boolean } | undefined;
+        if (hit?.found) hitTestBlocked = hit.blocked;
+      }
+      const diagnosis = classifyFailureDiagnosis({
+        targetStatus: (targetResult?.status ?? 'uncertain') as 'found' | 'not_found' | 'uncertain',
+        targetRect: targetResult?.status === 'found' ? toCss(targetResult.bbox) : null,
+        viewport,
+        blockers,
+        ...(hitTestBlocked !== undefined ? { hitTestBlocked } : {}),
+        errorBannerSeen: blockers.some((blocker) => blocker.id === 'error_alert_banner' && blocker.status === 'found'),
+      });
+      await writeFinding(viewport, {
+        rule_id: 'failure-diagnosis',
+        kind: 'failure-diagnosis',
+        metric: diagnosis.overlappingBlockerId ? `cause:${diagnosis.overlappingBlockerId}` : 'failure_cause',
+        value: diagnosis.cause === 'occluded_by_overlay' || diagnosis.cause === 'outside_viewport_or_clipped' ? 1 : 0,
+        outcome: 'advisory',
+        reason_code: diagnosis.cause,
+      });
+    } catch {
+      // Advisory-only path: diagnosis must never alter the locked verdict.
+    }
+  }
+
   async finalizeLifecycle(): Promise<void> {
     if (this.lifecycleFinalized) return;
     this.lifecycleFinalized = true;
     try {
+      await this.diagnoseOnFailure();
+      if (!this.configError) {
+        const results = await this.ensureInvariants();
+        const evidenceDir = process.env.LYDIAN_EVIDENCE_DIR;
+        if (evidenceDir && results.length > 0) {
+          await EvidenceBundler.forDirectory(evidenceDir).writeJson('invariants.json', { results });
+        }
+      }
       await this.captureAndClose();
     } finally {
       await this.writeStatusFile();

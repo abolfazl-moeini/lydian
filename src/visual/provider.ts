@@ -1,22 +1,25 @@
-import { BudgetLedger, estimateRequestCostMicrousd, type MoneyRates, type Reservation } from './budget.js';
+import { BudgetLedger, estimateActualCostMicrousd, estimateRequestCostMicrousd, type MoneyRates, type Reservation } from './budget.js';
 import { MemoryVisionCache, SingleFlight, cacheKeyFor, type VisionCache } from './cache.js';
-import type { ProviderKind, ResolvedVisionLimits } from './config.js';
+import type { ProviderKind, ResolvedModelOptions, ResolvedVisionLimits } from './config.js';
 import { SanitizedFrame } from './frame.js';
 import type { ExecutionPolicy } from './policy.js';
-import { assertVisionExploratory } from './policy.js';
+import { visionUsable } from './policy.js';
+import { parseResponseWithAdapter } from './response-adapters.js';
 import {
-  convertNvidiaResponse,
   extractJsonContent,
   extractUsageCostMicrousd,
-  parseCanonicalResponse,
+  extractUsageTokens,
   ProviderResponseError,
   type CanonicalResult,
+  type ProviderUsageTokens,
 } from './provider-response.js';
 
 export interface VisionQuestion { id: string; label: string }
 export interface LocateContext { project: string; environment: string; actor: string; target: string }
+export interface LocateUsage extends ProviderUsageTokens { elapsedMs: number; costMicrousd: number }
+
 export type LocateOutcome =
-  | { status: 'ok'; results: CanonicalResult[]; provider: string; model: string; attempts: number; settledCostMicrousd: number; fromCache: boolean }
+  | { status: 'ok'; results: CanonicalResult[]; provider: string; model: string; attempts: number; settledCostMicrousd: number; fromCache: boolean; usage?: LocateUsage }
   | { status: 'inconclusive'; reasonCode: string; attempts: number; provider?: string; model?: string };
 
 /** The single operation every vision provider must implement. */
@@ -42,10 +45,22 @@ export interface HttpVisionProviderOptions {
   requireZdr?: boolean;
   routeProvider?: string;
   fetchFn?: FetchFn;
+  modelOptions?: ResolvedModelOptions;
 }
 
 const MAX_QUESTIONS = 8;
 const MAX_OUTPUT_TOKENS = 1024;
+
+function modelOptionsOf(opts: HttpVisionProviderOptions): Required<Omit<ResolvedModelOptions, 'reasoningBudget'>> & { reasoningBudget?: number } {
+  const provided = opts.modelOptions;
+  return {
+    structuredOutput: provided?.structuredOutput ?? (opts.providerKind === 'openrouter' ? 'json_schema' : 'prompt_json'),
+    responseAdapter: provided?.responseAdapter ?? (opts.providerKind === 'nvidia' ? 'nvidia-nemotron-v1' : 'canonical-v1'),
+    coordinateSpace: provided?.coordinateSpace ?? 'norm_1000',
+    maxOutputTokens: provided?.maxOutputTokens ?? MAX_OUTPUT_TOKENS,
+    ...(provided?.reasoningBudget !== undefined ? { reasoningBudget: provided.reasoningBudget } : {}),
+  };
+}
 export const MAX_PROVIDER_RESPONSE_BYTES = 1024 * 1024;
 
 /** Read a provider body with a hard cap so an untrusted response cannot exhaust memory. */
@@ -87,47 +102,79 @@ export class HttpVisionProvider implements VisionProvider {
   async locateBatch(frame: SanitizedFrame, questions: VisionQuestion[], ctx: LocateContext): Promise<LocateOutcome> {
     const inconclusive = (reasonCode: string, attempts = 0): LocateOutcome =>
       ({ status: 'inconclusive', reasonCode, attempts, provider: this.opts.providerKind, model: this.opts.model });
-    if (this.opts.policy) {
-      try { assertVisionExploratory(this.opts.policy); } catch { return inconclusive('vision_disabled'); }
-    }
+    if (this.opts.policy && !visionUsable(this.opts.policy)) return inconclusive('vision_disabled');
     if (!(frame instanceof SanitizedFrame)) return inconclusive('unsanitized_frame');
     if (questions.length === 0 || questions.length > MAX_QUESTIONS) return inconclusive('batch_too_large');
     const excluded = new Set(frame.excludedQuestionIds);
     const active = questions.filter((q) => !excluded.has(q.id));
     if (active.length === 0) return inconclusive('no_coverage');
+    const chain = this.chainMembers();
     const key = cacheKeyFor({
       frameDigest: frame.digest, project: ctx.project, environment: ctx.environment,
       actor: ctx.actor, target: ctx.target, crop: frame.crop,
       provider: this.opts.providerKind, model: this.opts.model,
       questionIds: active.map((q) => q.id),
+      modelOptions: modelOptionsOf(this.opts),
+      responseParams: {
+        questions: active.map(({ id, label }) => ({ id, label })).sort((a, b) => a.id.localeCompare(b.id)),
+        chain: chain.map(({ opts }) => ({
+          provider: opts.providerKind, model: opts.model, baseUrl: opts.baseUrl,
+          settings: modelOptionsOf(opts), triggerOn: opts.triggerOn ?? [],
+          requireZdr: Boolean(opts.requireZdr), routeProvider: opts.routeProvider ?? null,
+        })),
+      },
     });
-    const cached = await this.cache.get(key).catch(() => null);
-    if (cached) return this.ok(cached.response.results, 0, 0, true, excluded, questions);
+    const readCached = async () => {
+      const cached = await this.cache.get(key).catch(() => null);
+      const member = chain.find(({ opts }) => opts.providerKind === cached?.source && opts.model === cached?.model);
+      if (cached && member) return this.ok(cached.response.results, 0, 0, true, excluded, questions, member);
+      return null;
+    };
+    const cached = await readCached();
+    if (cached) return cached;
     try {
       return await this.flight.run(key, async () => {
-        const again = await this.cache.get(key).catch(() => null);
-        if (again) return this.ok(again.response.results, 0, 0, true, excluded, questions);
-        return this.sendWithRetries(frame, active, ctx, key, excluded, questions);
+        const again = await readCached();
+        if (again) return again;
+        return this.sendWithRetries(frame, active, key, excluded, questions, chain);
       });
     } catch {
       return inconclusive('provider_error');
     }
   }
 
-  private ok(results: CanonicalResult[], attempts: number, settled: number, fromCache: boolean, excluded: Set<string>, all: VisionQuestion[]): LocateOutcome {
+  private ok(results: CanonicalResult[], attempts: number, settled: number, fromCache: boolean, excluded: Set<string>, all: VisionQuestion[], member: HttpVisionProvider = this, usage?: LocateUsage): LocateOutcome {
     const merged = [...results];
     for (const q of all) {
       if (excluded.has(q.id)) merged.push({ id: q.id, status: 'uncertain' });
     }
-    return { status: 'ok', results: merged, provider: this.opts.providerKind, model: this.opts.model, attempts, settledCostMicrousd: settled, fromCache };
+    return {
+      status: 'ok', results: merged, provider: member.opts.providerKind, model: member.opts.model,
+      attempts, settledCostMicrousd: settled, fromCache,
+      ...(usage ? { usage } : {}),
+    };
   }
 
-  private buildPrompt(questions: VisionQuestion[]): string {
+  private chainMembers(): HttpVisionProvider[] {
+    const chain = [this as HttpVisionProvider];
+    for (let current = this.opts.fallback; current instanceof HttpVisionProvider && !chain.includes(current); current = current.opts.fallback) {
+      chain.push(current);
+    }
+    return chain;
+  }
+
+  private buildPrompt(questions: VisionQuestion[], frame: SanitizedFrame, space: ResolvedModelOptions['coordinateSpace']): string {
     const lines = questions.map((q) => `- id: ${q.id}, target: ${q.label}`).join('\n');
+    const coordinates = {
+      norm_1000: '[x1,y1,x2,y2] in 0..1000',
+      norm_1000_yx: '[y1,x1,y2,x2] in 0..1000',
+      norm_0_1: '[x1,y1,x2,y2] in 0..1',
+      pixel: `[x1,y1,x2,y2] in pixels within ${frame.width}x${frame.height}`,
+    }[space];
     return [
       'Locate each target in the image. Reply with JSON only:',
       '{"results":[{"id":"...","status":"found","bbox":[x1,y1,x2,y2]},{"id":"...","status":"not_found"}]}',
-      'bbox coordinates are integers in 0..1000 measured from the top-left. Exactly one result per id.',
+      `Use bbox coordinates ${coordinates}, measured from the top-left. Exactly one result per id.`,
       'Targets:', lines,
     ].join('\n');
   }
@@ -135,29 +182,34 @@ export class HttpVisionProvider implements VisionProvider {
   private async sendWithRetries(
     frame: SanitizedFrame,
     active: VisionQuestion[],
-    ctx: LocateContext,
     cacheKey: string,
     excluded: Set<string>,
     all: VisionQuestion[],
+    chain: HttpVisionProvider[],
   ): Promise<LocateOutcome> {
-    const prompt = this.buildPrompt(active);
-    let estimate: number;
-    try {
-      estimate = estimateRequestCostMicrousd({
-        imageWidth: frame.width, imageHeight: frame.height, promptChars: prompt.length,
-        maxOutputTokens: MAX_OUTPUT_TOKENS, rates: this.opts.rates,
-      });
-    } catch {
-      return { status: 'inconclusive', reasonCode: 'unknown_rate', attempts: 0, provider: this.opts.providerKind, model: this.opts.model };
-    }
-    const runDeadline = Date.now() + this.opts.limits.run_timeout_ms;
+    const runDeadline = Date.now() + Math.min(...chain.map(({ opts }) => opts.limits.run_timeout_ms));
     let attempts = 0;
     let retried = false;
 
     const attemptOnce = async (provider: HttpVisionProvider): Promise<
-      | { ok: CanonicalResult[]; settled: number }
+      | { ok: CanonicalResult[]; settled: number; usage: LocateUsage }
       | { fail: string; trigger?: string }
     > => {
+      const startedAt = Date.now();
+      const memberOptions = modelOptionsOf(provider.opts);
+      const prompt = this.buildPrompt(active, frame, memberOptions.coordinateSpace);
+      let estimate: number;
+      try {
+        // Reserve the worst-case cost of THIS member: chain members can have
+        // different rates, so the head's estimate must not authorize a paid fallback.
+        estimate = estimateRequestCostMicrousd({
+          imageWidth: frame.width, imageHeight: frame.height, promptChars: prompt.length,
+          maxOutputTokens: memberOptions.maxOutputTokens, reasoningTokens: memberOptions.reasoningBudget ?? 0,
+          rates: provider.opts.rates,
+        });
+      } catch {
+        return { fail: 'unknown_rate' };
+      }
       const reservation: Reservation | null = provider.opts.budget.reserve(estimate);
       if (!reservation) return { fail: 'budget_exhausted' };
       attempts += 1;
@@ -174,7 +226,10 @@ export class HttpVisionProvider implements VisionProvider {
         const timed = (error as Error)?.name === 'AbortError';
         return timed ? { fail: 'timeout', trigger: 'timeout' } : { fail: 'network_error' };
       }
-      clearTimeout(timer);
+      if (!response.ok || response.status === 202) {
+        clearTimeout(timer);
+        void response.body?.cancel().catch(() => {});
+      }
       if (response.status === 202) { provider.opts.budget.abandon(reservation); return { fail: 'accepted_async' }; }
       if (response.status === 401 || response.status === 403) { provider.opts.budget.abandon(reservation); return { fail: 'auth_failed' }; }
       if (response.status === 429 || response.status >= 500) {
@@ -187,46 +242,58 @@ export class HttpVisionProvider implements VisionProvider {
         raw = JSON.parse(await readBoundedText(response)) as unknown;
       } catch {
         provider.opts.budget.abandon(reservation);
-        return { fail: 'invalid_response' };
+        return controller.signal.aborted ? { fail: 'timeout', trigger: 'timeout' } : { fail: 'invalid_response' };
+      } finally {
+        clearTimeout(timer);
       }
       try {
         const json = extractJsonContent(raw);
-        const batch = provider.opts.providerKind === 'nvidia'
-          ? convertNvidiaResponse(json, active.map((q) => q.id))
-          : parseCanonicalResponse(json, active.map((q) => q.id));
-        const actual = extractUsageCostMicrousd(raw) ?? estimate;
+        const batch = parseResponseWithAdapter(json, active, {
+          responseAdapter: memberOptions.responseAdapter,
+          coordinateSpace: memberOptions.coordinateSpace,
+          imageSize: { width: frame.width, height: frame.height },
+        });
+        const tokens = extractUsageTokens(raw);
+        let actual = extractUsageCostMicrousd(raw);
+        if (actual === null && (tokens.promptTokens !== undefined && tokens.completionTokens !== undefined)) {
+          try { actual = estimateActualCostMicrousd(tokens, provider.opts.rates); } catch { actual = null; }
+        }
+        actual ??= reservation.estimatedMicrousd;
         provider.opts.budget.settle(reservation, actual);
-        return { ok: batch.results, settled: actual };
+        return {
+          ok: batch.results,
+          settled: actual,
+          usage: { ...tokens, elapsedMs: Date.now() - startedAt, costMicrousd: actual },
+        };
       } catch (error) {
         provider.opts.budget.abandon(reservation);
-        const code = error instanceof ProviderResponseError ? (error.code === 'incomplete_response' ? 'incomplete_response' : 'invalid_response') : 'invalid_response';
-        return { fail: code };
+        if (error instanceof ProviderResponseError) {
+          if (error.code === 'incomplete_response') return { fail: 'incomplete_response', trigger: 'incomplete_response' };
+          if (error.code === 'policy_rejected') return { fail: 'policy_rejected' };
+        }
+        return { fail: 'invalid_response' };
       }
     };
 
-    const chain: HttpVisionProvider[] = [
-      this,
-      ...(this.opts.fallback instanceof HttpVisionProvider ? [this.opts.fallback] : []),
-    ];
-    let useFallback = false;
+    let index = 0;
     for (;;) {
-      const current = (useFallback ? chain[1] : chain[0])!;
+      const current = chain[index]!;
       const result = await attemptOnce(current);
       if ('ok' in result) {
-        const outcome = this.ok(result.ok, attempts, result.settled, false, excluded, all);
+        const outcome = this.ok(result.ok, attempts, result.settled, false, excluded, all, current, result.usage);
         if (!result.ok.some((entry) => entry.status === 'uncertain')) {
-          await this.cache.set(cacheKey, { response: { results: result.ok }, source: this.opts.providerKind }).catch(() => {});
+          await this.cache.set(cacheKey, { response: { results: result.ok }, source: current.opts.providerKind, model: current.opts.model }).catch(() => {});
         }
         return outcome;
       }
       const reason = result.fail;
-      if (reason === 'accepted_async' || reason === 'auth_failed' || reason === 'invalid_response' || reason === 'incomplete_response' || reason === 'policy_rejected' || reason === 'budget_exhausted') {
+      if (reason === 'accepted_async' || reason === 'auth_failed' || reason === 'invalid_response' || reason === 'policy_rejected' || reason === 'budget_exhausted' || reason === 'unknown_rate') {
         return { status: 'inconclusive', reasonCode: reason, attempts, provider: current.opts.providerKind, model: current.opts.model };
       }
       const triggered = result.trigger !== undefined && current.opts.triggerOn?.includes(result.trigger);
-      if (!useFallback && chain.length > 1 && triggered && !retried) {
-        retried = true; // fallback consumes the single retry slot
-        useFallback = true;
+      if (index + 1 < chain.length && triggered && Date.now() < runDeadline) {
+        retried = true;
+        index += 1;
         continue;
       }
       if (!retried && Date.now() < runDeadline) {
@@ -239,10 +306,12 @@ export class HttpVisionProvider implements VisionProvider {
 
   private async doFetch(frame: SanitizedFrame, prompt: string, signal: AbortSignal): Promise<Response> {
     const fetchFn: FetchFn = this.opts.fetchFn ?? ((url, init) => fetch(url, { ...init, redirect: 'error' }));
+    const options = modelOptionsOf(this.opts);
     const body: Record<string, unknown> = {
       model: this.opts.model,
       temperature: 0,
-      max_tokens: MAX_OUTPUT_TOKENS,
+      max_tokens: options.maxOutputTokens,
+      ...(options.reasoningBudget !== undefined ? { reasoning_budget: options.reasoningBudget } : {}),
       messages: [{
         role: 'user',
         content: [
@@ -251,7 +320,7 @@ export class HttpVisionProvider implements VisionProvider {
         ],
       }],
     };
-    if (this.opts.providerKind === 'openrouter') {
+    if (options.structuredOutput === 'json_schema') {
       body.response_format = {
         type: 'json_schema',
         json_schema: {
@@ -275,6 +344,10 @@ export class HttpVisionProvider implements VisionProvider {
           },
         },
       };
+    } else if (options.structuredOutput === 'json_object') {
+      body.response_format = { type: 'json_object' };
+    }
+    if (this.opts.providerKind === 'openrouter') {
       const route: Record<string, unknown> = { allow_fallbacks: false, require_parameters: true, data_collection: 'deny' };
       if (this.opts.routeProvider) route.only = [this.opts.routeProvider];
       if (this.opts.requireZdr) route.zdr = true;

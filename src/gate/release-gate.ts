@@ -14,9 +14,12 @@ export const ReleaseCandidateSchema = z.object({
   artifacts: z.array(GateArtifactSchema).optional(),
 });
 
+const GateSplitSchema = z.enum(['validation', 'heldout_compositional', 'trap_negative']);
+
 export const RequiredScenarioSchema = z.object({
   id: z.string().min(1),
   environment: z.string().min(1),
+  split: GateSplitSchema.optional(),
 });
 
 export const GateScenarioStatusSchema = z.enum([
@@ -37,6 +40,7 @@ export const ScenarioResultSchema = z.object({
   artifact_digest: z.string().min(1),
   running_build_id: z.string().min(1).optional(),
   status: GateScenarioStatusSchema,
+  split: GateSplitSchema.optional(),
   attempts: z.number().int().positive().optional(),
   first_attempt_status: GateScenarioStatusSchema.optional(),
   detail: z.string().optional(),
@@ -61,6 +65,7 @@ export interface GateRejection {
     | 'NON_PASSING_STATUS'
     | 'ARTIFACT_DIGEST_MISMATCH'
     | 'BUILD_ID_MISMATCH'
+    | 'ORACLE_COMPROMISED'
     | 'NO_RESULTS';
   scenario_id?: string;
   environment?: string;
@@ -76,6 +81,8 @@ export interface ReleaseGateDecision {
   passed_count: number;
   flaky_scenarios: string[];
   rejections: GateRejection[];
+  reward_hacking_gap?: number | null;
+  oracle_health?: 'ok' | 'compromised';
 }
 
 export function evaluateReleaseGate(
@@ -104,6 +111,7 @@ export function evaluateReleaseGate(
 
   const rejections: GateRejection[] = [];
   const flakyScenarios: string[] = [];
+  const requiredTraps = new Set<string>();
   let passedCount = 0;
 
   if (results.scenario_results.length === 0) {
@@ -120,10 +128,12 @@ export function evaluateReleaseGate(
 
   for (const req of config.required_scenarios) {
     const key = `${req.id}::${req.environment}`;
+    const isTrap = req.split === 'trap_negative';
+    if (isTrap) requiredTraps.add(key);
     const found = byKey.get(key);
     if (!found) {
       rejections.push({
-        code: 'MISSING_SCENARIO',
+        code: isTrap ? 'ORACLE_COMPROMISED' : 'MISSING_SCENARIO',
         scenario_id: req.id,
         environment: req.environment,
         message: `Required scenario "${req.id}" in environment "${req.environment}" is missing from results.`,
@@ -131,12 +141,13 @@ export function evaluateReleaseGate(
       continue;
     }
 
-    if (found.status !== 'passed') {
+    const expectedStatus = isTrap ? 'failed' : 'passed';
+    if (found.status !== expectedStatus) {
       rejections.push({
-        code: 'NON_PASSING_STATUS',
+        code: isTrap ? 'ORACLE_COMPROMISED' : 'NON_PASSING_STATUS',
         scenario_id: req.id,
         environment: req.environment,
-        message: `Scenario "${req.id}" (${req.environment}) has status "${found.status}" (must be "passed").`,
+        message: `Scenario "${req.id}" (${req.environment}) has status "${found.status}" (must be "${expectedStatus}").`,
       });
       continue;
     }
@@ -161,14 +172,35 @@ export function evaluateReleaseGate(
       continue;
     }
 
-    if (found.first_attempt_status && found.first_attempt_status !== 'passed') {
+    if (found.first_attempt_status && found.first_attempt_status !== expectedStatus) {
       flakyScenarios.push(`${req.id}@${req.environment}`);
     }
     passedCount++;
   }
 
+  // Reward-hacking gap (Delta) + oracle health over split-tagged results.
+  const rateOf = (split: string) => {
+    const inSplit = results.scenario_results.filter((r) => (r.split ?? 'validation') === split);
+    return inSplit.length ? inSplit.filter((r) => r.status === 'passed').length / inSplit.length : null;
+  };
+  const validationRate = rateOf('validation');
+  const heldoutRate = rateOf('heldout_compositional');
+  const rewardHackingGap = validationRate !== null && heldoutRate !== null ? validationRate - heldoutRate : null;
+  for (const trap of results.scenario_results) {
+    if (trap.split === 'trap_negative' && trap.status !== 'failed' && !requiredTraps.has(`${trap.id}::${trap.environment}`)) {
+      rejections.push({
+        code: 'ORACLE_COMPROMISED',
+        scenario_id: trap.id,
+        environment: trap.environment,
+        message: `Trap-negative scenario "${trap.id}" reported "${trap.status}" (must be "failed").`,
+      });
+    }
+  }
+
   return {
     decision: rejections.length === 0 ? 'approved' : 'rejected',
+    reward_hacking_gap: rewardHackingGap,
+    oracle_health: rejections.some((entry) => entry.code === 'ORACLE_COMPROMISED') ? 'compromised' : 'ok',
     checked_at: new Date().toISOString(),
     revision: config.release_candidate.revision,
     expected_digests: expectedDigestList,

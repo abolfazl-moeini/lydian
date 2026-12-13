@@ -29,3 +29,6 @@ export {
 } from '../visual/rules.js';
 export { resolveExecutionPolicy, parseExecutionPolicyEnv, type ExecutionPolicy } from '../visual/policy.js';
 export { minGap, iou, overlapRatio, clutterRatio, isClipped, normalizedBBoxToCss } from '../visual/geometry.js';
+export { auditUxBoxes, auditClutter, auditOverlapPair, auditPrimaryCtaHierarchy, auditTinyTarget } from '../visual/ux-auditor.js';
+export { diffGate } from '../visual/diff-gate.js';
+export { classifyFailureDiagnosis } from '../visual/failure-diagnoser.js';

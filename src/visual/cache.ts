@@ -31,6 +31,13 @@ export interface VisionCacheKeyInput {
   model: string;
   questionIds: string[];
   responseParams?: Record<string, unknown>;
+  modelOptions?: {
+    responseAdapter?: string;
+    coordinateSpace?: string;
+    structuredOutput?: string;
+    reasoningBudget?: number;
+    maxOutputTokens?: number;
+  };
 }
 
 export function cacheKeyFor(input: VisionCacheKeyInput): string {
@@ -49,17 +56,19 @@ export function cacheKeyFor(input: VisionCacheKeyInput): string {
     promptVersion: PROMPT_VERSION,
     questionIds: [...input.questionIds].sort(),
     responseParams: input.responseParams ?? {},
+    modelOptions: input.modelOptions ?? {},
   };
   return createHash('sha256').update(stable(material)).digest('hex');
 }
 
-export interface StoredVisionResponse { response: CanonicalBatch; source: string }
+export interface StoredVisionResponse { response: CanonicalBatch; source: string; model?: string | undefined }
 
 const storedSchema = z.object({
   version: z.literal(CACHE_SCHEMA_VERSION),
   storedAt: z.number(),
   expiresAt: z.number(),
   source: z.string().min(1),
+  model: z.string().min(1).optional(),
   response: z.object({ results: z.array(CanonicalResultSchema).max(8) }).strict(),
 }).strict();
 
@@ -148,7 +157,7 @@ export class DiskVisionCache implements VisionCache {
     const parsed = storedSchema.safeParse(data);
     if (!parsed.success) { await rm(this.pathFor(key), { force: true }).catch(() => {}); return null; }
     if (parsed.data.expiresAt <= this.now()) { await rm(this.pathFor(key), { force: true }).catch(() => {}); return null; }
-    return servable({ response: parsed.data.response, source: parsed.data.source });
+    return servable({ response: parsed.data.response, source: parsed.data.source, model: parsed.data.model });
   }
 
   async set(key: string, value: StoredVisionResponse): Promise<void> {
@@ -160,6 +169,7 @@ export class DiskVisionCache implements VisionCache {
       storedAt: this.now(),
       expiresAt: this.now() + this.ttlMs,
       source: value.source,
+      model: value.model,
       response: value.response,
     };
     const target = this.pathFor(key);

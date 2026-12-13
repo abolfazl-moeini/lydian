@@ -1,0 +1,164 @@
+{
+  "01_sandbox_web": {
+    "viewport": [
+      1280,
+      720
+    ],
+    "boxes": {
+      "sign_in_btn": [
+        162,
+        120,
+        235,
+        151
+      ],
+      "create_btn": [
+        248,
+        165,
+        316,
+        192
+      ],
+      "approve_btn": [
+        40,
+        280,
+        175,
+        311
+      ]
+    }
+  },
+  "02_persian_rtl_form": {
+    "viewport": [
+      1280,
+      720
+    ],
+    "boxes": {
+      "search_input": [
+        509,
+        16,
+        869,
+        54
+      ],
+      "error_box": [
+        360,
+        200,
+        920,
+        243
+      ],
+      "disabled_btn": [
+        360,
+        341,
+        466,
+        378
+      ],
+      "primary_cta": [
+        787,
+        402,
+        920,
+        445
+      ],
+      "secondary_btn": [
+        683,
+        402,
+        775,
+        445
+      ]
+    }
+  },
+  "03_overlap_bug": {
+    "viewport": [
+      1280,
+      720
+    ],
+    "boxes": {
+      "submit_order_btn": [
+        774,
+        539,
+        940,
+        585
+      ],
+      "blocking_banner": [
+        520,
+        529,
+        980,
+        610
+      ]
+    }
+  },
+  "04_clean_no_error": {
+    "viewport": [
+      1280,
+      720
+    ],
+    "boxes": {
+      "signup_btn": [
+        400,
+        342,
+        880,
+        383
+      ],
+      "email_input": [
+        400,
+        204,
+        880,
+        241
+      ]
+    }
+  },
+  "05_dense_dashboard": {
+    "viewport": [
+      1280,
+      720
+    ],
+    "boxes": {
+      "sidebar": [
+        0,
+        0,
+        252,
+        720
+      ],
+      "export_btn": [
+        1146,
+        24,
+        1248,
+        57
+      ],
+      "delete_row_1": [
+        1048,
+        139,
+        1107,
+        162
+      ],
+      "filter_input": [
+        868,
+        24,
+        1134,
+        57
+      ]
+    }
+  },
+  "06_canvas_chart": {
+    "viewport": [
+      1280,
+      720
+    ],
+    "boxes": {
+      "canvas": [
+        189,
+        109,
+        1091,
+        611
+      ],
+      "canvas_download_btn": [
+        889,
+        131,
+        1049,
+        171
+      ],
+      "red_bar_apr": [
+        659,
+        199,
+        729,
+        539
+      ]
+    }
+  }
+}

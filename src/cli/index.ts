@@ -17,6 +17,8 @@ import {
 import { runReleaseGate } from '../gate/runner.js';
 import { formatReceipt, type ReceiptFormat } from '../gate/receipt-formatters.js';
 import { GATE_PRESETS, type GatePresetName } from '../gate/presets.js';
+import { runVisionCommand } from './vision-command.js';
+import type { ExecutionPolicyInput } from '../visual/policy.js';
 
 function option(args: string[], key: string): string | undefined {
   const index = args.indexOf(key);
@@ -47,7 +49,15 @@ Commands:
   gate         Evaluate release-gate contract (Fail-Closed)
   release-gate Execute declarative release-gate.yaml across any project stack
   init-gate    Scaffold a release-gate.yaml preset (npm-cli, python-wheel, wp-plugin, docker-web, mobile)
-  verify-asf   Run verification for asf-v6`;
+  verify-asf   Run verification for asf-v6
+  vision       Manage operator vision profiles (init|profiles|probe|bench)
+
+Vision options for run and verify-asf:
+  --visual-audit
+  --visual-on-failure
+  --visual-on-diff --visual-baseline <masked.png>
+  --vision-profile <id> [--vision-model <model>]
+  --allow-cloud-vision`;
 
 export interface ParsedCliArgs {
   command?: string;
@@ -56,7 +66,7 @@ export interface ParsedCliArgs {
   exitCode?: number;
 }
 
-const COMMANDS = new Set(['doctor', 'run', 'compile', 'ingest', 'pack-context', 'gate', 'release-gate', 'init-gate', 'verify-asf']);
+const COMMANDS = new Set(['doctor', 'run', 'compile', 'ingest', 'pack-context', 'gate', 'release-gate', 'init-gate', 'verify-asf', 'vision']);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   if (argv.includes('--version') || argv.includes('-v')) {
@@ -68,6 +78,45 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const [command, ...args] = argv;
   if (!command || !COMMANDS.has(command)) return { args, exitCode: 2 };
   return { command, args };
+}
+
+export interface RunVisionFlags extends ExecutionPolicyInput {
+  visionProfileId?: string;
+  visionModel?: string;
+  profile?: string;
+  tags?: string;
+}
+
+/** Dual-speed BDD (B2): explicit --tags wins; fast profile = @api-fast, full = everything else. */
+export function resolveProfileTags(flags: RunVisionFlags): string | undefined {
+  if (flags.tags) return flags.tags;
+  if (flags.profile === 'fast') return '@api-fast';
+  if (flags.profile === 'full') return 'not @api-fast';
+  return undefined;
+}
+
+/** Vision trigger flags for `run`/`verify-asf`. Strict/gate resolution downstream overrides all of them. */
+export function parseRunVisionFlags(args: string[]): RunVisionFlags {
+  const visualAudit = args.includes('--visual-audit');
+  const rawMode = option(args, '--mode');
+  const mode = visualAudit || args.includes('--visual-on-diff') ? 'exploratory' : rawMode === 'exploratory' ? 'exploratory' : 'spec';
+  const visionProfileId = option(args, '--vision-profile');
+  const visionModel = option(args, '--vision-model');
+  const profile = option(args, '--profile');
+  const tags = option(args, '--tags');
+  const visualBaseline = option(args, '--visual-baseline');
+  return {
+    mode: mode as 'spec' | 'exploratory',
+    allowCloudVision: args.includes('--allow-cloud-vision'),
+    visualAudit: mode === 'exploratory',
+    onFailureVision: args.includes('--visual-on-failure'),
+    visualOnDiff: args.includes('--visual-on-diff'),
+    ...(visualBaseline ? { visualBaseline } : {}),
+    ...(visionProfileId ? { visionProfileId } : {}),
+    ...(visionModel ? { visionModel } : {}),
+    ...(profile ? { profile } : {}),
+    ...(tags ? { tags } : {}),
+  };
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
@@ -130,6 +179,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if (parsed.command === 'run') {
     const manifest = option(parsed.args, '--manifest');
     const feature = option(parsed.args, '--feature');
+    const visionFlags = parseRunVisionFlags(parsed.args);
     const mode = option(parsed.args, '--mode') ?? 'spec';
     const strict = parsed.args.includes('--strict');
     const stepsArg = option(parsed.args, '--steps');
@@ -146,7 +196,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const result = await runScenario(manifest, feature, option(parsed.args, '--out'), undefined, parsed.args.includes('--reconfirm'), {
         stepPaths,
         strict,
-        policy: { mode: mode as 'spec' | 'exploratory', allowCloudVision: parsed.args.includes('--allow-cloud-vision') },
+        tags: resolveProfileTags(visionFlags),
+        checkFlaky: parsed.args.includes('--check-flaky'),
+        policy: visionFlags,
       });
       process.stdout.write(`${JSON.stringify({ run_id: result.runId, status: result.status, output: result.output })}\n`);
       return result.exitCode;
@@ -261,6 +313,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 2;
     }
     try {
+      const verifyFlags = parseRunVisionFlags(parsed.args);
       const verifyMode = option(parsed.args, '--mode') ?? 'spec';
       if (verifyMode !== 'spec' && verifyMode !== 'exploratory') {
         process.stderr.write('Unknown --mode. Allowed: spec, exploratory.\n');
@@ -272,7 +325,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         `${runDir}/lydian-evidence`,
         undefined,
         parsed.args.includes('--reconfirm'),
-        { stepPaths, strict, policy: { mode: verifyMode as 'spec' | 'exploratory', allowCloudVision: parsed.args.includes('--allow-cloud-vision') } },
+        { stepPaths, strict, tags: resolveProfileTags(verifyFlags), checkFlaky: parsed.args.includes('--check-flaky'), policy: verifyFlags },
       );
       const reportDir = outDir ?? (parsed.args.includes('--asf-layout') ? join(runDir, 'logs', 'verify') : runDir);
       const runtime = result.runtimeReport;
@@ -347,6 +400,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
       return 2;
     }
+  }
+  if (parsed.command === 'vision') {
+    return runVisionCommand(parsed.args);
   }
   process.stderr.write(`Command "${parsed.command}" is not implemented yet.\n`);
   return 2;

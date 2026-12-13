@@ -159,6 +159,19 @@ describe('B5 gate split / reward hacking gap / oracle health', () => {
     expect(decision.decision).toBe('rejected');
     expect(decision.rejections.some((r) => r.code === 'ORACLE_COMPROMISED')).toBe(true);
   });
+
+  it('ACCURATE-B5-TRAP accepts a required trap only when it fails behaviorally', () => {
+    const config = {
+      release_candidate: { revision: 'abc', artifact_digest: 'sha256:abc' },
+      required_scenarios: [{ id: 'trap-1', environment: 'ci', split: 'trap_negative' as const }],
+    };
+    const evaluate = (status: 'failed' | 'passed' | 'blocked') => evaluateReleaseGate(config, {
+      scenario_results: [{ ...baseResult('trap-1', status), status, split: 'trap_negative', environment: 'ci' }],
+    });
+    expect(evaluate('failed')).toMatchObject({ decision: 'approved', oracle_health: 'ok' });
+    expect(evaluate('blocked')).toMatchObject({ decision: 'rejected', oracle_health: 'compromised' });
+    expect(evaluate('passed')).toMatchObject({ decision: 'rejected', oracle_health: 'compromised' });
+  });
 });
 
 describe('B5 statesEqual default comparison', () => {

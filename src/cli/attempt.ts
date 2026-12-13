@@ -40,7 +40,8 @@ function resolveDefaultStepImports(): string[] {
   const lifecyclePath = resolveFirst(['lifecycle.js', 'lifecycle.ts']);
   const commonPath = resolveFirst(['common.steps.js', 'common.steps.ts']);
   const visualPath = resolveFirst(['visual.steps.js', 'visual.steps.ts']);
-  return [worldPath, lifecyclePath, commonPath, visualPath].filter((p): p is string => Boolean(p));
+  const resiliencePath = resolveFirst(['resilience.steps.js', 'resilience.steps.ts']);
+  return [worldPath, lifecyclePath, commonPath, visualPath, resiliencePath].filter((p): p is string => Boolean(p));
 }
 
 export async function executeAttempt(
@@ -50,6 +51,8 @@ export async function executeAttempt(
   featurePath: string,
   executor?: ScenarioExecutor,
   stepPaths: string[] = [],
+  attemptEnv: NodeJS.ProcessEnv = {},
+  tags?: string,
 ): Promise<AttemptResult> {
   const attemptDir = join(resolve(runDir), 'attempts', String(attempt));
   await mkdir(attemptDir, { recursive: true });
@@ -77,17 +80,32 @@ export async function executeAttempt(
     };
   }
 
-  const previousStatusPath = process.env.LYDIAN_STATUS_PATH;
-  const previousManifest = process.env.LYDIAN_MANIFEST;
-  process.env.LYDIAN_STATUS_PATH = statusPath;
-  process.env.LYDIAN_MANIFEST = resolve(manifestPath);
+  const childEnv = {
+    ...attemptEnv,
+    LYDIAN_STATUS_PATH: statusPath,
+    LYDIAN_MANIFEST: resolve(manifestPath),
+  };
   let childExit = 0;
   let output = '';
   try {
     if (executor) {
-      await executor(resolve(featurePath), undefined);
+      // The in-process executor uses the legacy process.env transport.
+      const keys = Object.keys(childEnv);
+      const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+      try {
+        for (const [key, value] of Object.entries(childEnv)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+        await executor(resolve(featurePath), undefined);
+      } finally {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
     } else {
-      const env: NodeJS.ProcessEnv = { ...process.env };
+      const env: NodeJS.ProcessEnv = { ...process.env, ...childEnv };
       const extraSteps = stepPaths.length
         ? stepPaths
         : (process.env.LYDIAN_STEPS_PATHS?.split(',').map((s) => s.trim()).filter(Boolean) ?? []);
@@ -105,7 +123,7 @@ export async function executeAttempt(
         }
         env.NODE_OPTIONS = [env.NODE_OPTIONS, `--import ${tsxLoader}`].filter(Boolean).join(' ');
       }
-      const cucumberArgs = [resolve(featurePath), ...imports.flatMap((p) => ['--import', p])];
+      const cucumberArgs = [resolve(featurePath), ...imports.flatMap((p) => ['--import', p]), ...(tags ? ['--tags', tags] : [])];
       const cucumberBin = resolveCucumberBin();
       const result = await exec(cucumberBin, cucumberArgs, { env });
       output = result.stdout;
@@ -121,11 +139,6 @@ export async function executeAttempt(
     }
     childExit = typeof details.code === 'number' ? details.code : 1;
     if (childExit === 0) childExit = 1;
-  } finally {
-    if (previousStatusPath === undefined) delete process.env.LYDIAN_STATUS_PATH;
-    else process.env.LYDIAN_STATUS_PATH = previousStatusPath;
-    if (previousManifest === undefined) delete process.env.LYDIAN_MANIFEST;
-    else process.env.LYDIAN_MANIFEST = previousManifest;
   }
 
   const statusFile = await readRunStatusFile(statusPath);

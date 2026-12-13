@@ -125,7 +125,7 @@ export function planMaskRects(args: {
   const push = (rect: Rect | null) => { if (rect) masks.push(rect); };
   for (const rect of args.sensitiveRects ?? []) push(clipRect(padCssRect(rect), args.frame));
   for (const rect of args.unknownRects ?? []) push(clipRect(rect, args.frame));
-  if (args.keepRects && args.keepRects.length > 0) {
+  if (args.keepRects) {
     const kept = args.keepRects.map((rect) => clipRect(rect, args.frame)).filter((r): r is Rect => r !== null);
     const xs = [...new Set([0, args.frame.width, ...kept.flatMap((r) => [r.x, r.x + r.width])])].sort((a, b) => a - b);
     const ys = [...new Set([0, args.frame.height, ...kept.flatMap((r) => [r.y, r.y + r.height])])].sort((a, b) => a - b);
@@ -178,7 +178,14 @@ export function buildSanitizedFrame(input: BuildSanitizedFrameInput): SanitizedF
   const expectedWidth = Math.round(input.crop.width);
   const expectedHeight = Math.round(input.crop.height);
   if (size.width !== expectedWidth || size.height !== expectedHeight) {
-    throw new FrameRejectedError('frame_size_mismatch', `expected ${expectedWidth}x${expectedHeight}, got ${size.width}x${size.height}`);
+    // Controlled downscale: sent image may be smaller than the css crop as long as
+    // the aspect ratio matches (geometry mapping inverts the scale deterministically).
+    const cropAspect = input.crop.width / input.crop.height;
+    const sentAspect = size.width / size.height;
+    const aspectMatches = Math.abs(cropAspect - sentAspect) / cropAspect <= 0.01;
+    if (!aspectMatches || size.width > expectedWidth || size.height > expectedHeight) {
+      throw new FrameRejectedError('frame_size_mismatch', `expected ${expectedWidth}x${expectedHeight} (or a proportional downscale), got ${size.width}x${size.height}`);
+    }
   }
   if (size.width * size.height > MAX_FRAME_MEGAPIXELS) {
     throw new FrameRejectedError('frame_too_large', 'frame exceeds the 4 megapixel cap; use an approved crop (inconclusive)');

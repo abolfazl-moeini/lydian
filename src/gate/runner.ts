@@ -42,6 +42,7 @@ export const GateScenarioSpecSchema = z
     assert_stdout_regex: z.string().optional(),
     // Native Lydian behavior scenario: run .feature with manifest in-process
     feature: z.string().min(1).optional(),
+    split: z.enum(['validation', 'heldout_compositional', 'trap_negative']).optional(),
     manifest: z.string().min(1).optional(),
     steps: z.array(z.string().min(1)).optional(),
     strict: z.boolean().default(true),
@@ -126,12 +127,14 @@ export interface GateRunOutput {
   port?: number;
   preflight?: { clean: boolean; in_sync: boolean; versions: Record<string, string | null> };
   decision: ReleaseGateDecision;
+  flaky_scenarios?: string[];
   scenario_results: Array<{
     id: string;
     environment: string;
     artifact_digest: string;
     running_build_id: string;
     status: 'passed' | 'failed' | 'blocked' | 'skipped' | 'coverage_gap' | 'inconclusive' | 'not_attempted' | 'confirmed_defect';
+    split?: 'validation' | 'heldout_compositional' | 'trap_negative';
     detail: string;
     evidence: string;
   }>;
@@ -316,6 +319,7 @@ export async function runReleaseGate(
     ...spec.clean_room.env,
     [primaryBuildIdEnv]: expectedBuildId,
     LYDIAN_BUILD_ID: expectedBuildId,
+    LYDIAN_RELEASE_GATE: '1',
     LYDIAN_INSTALL_DIR: installDir,
     LYDIAN_TMP_DIR: tmpRoot,
   };
@@ -434,13 +438,14 @@ export async function runReleaseGate(
             ...(stepPaths ? { stepPaths } : {}),
             strict: true,
           });
-          const status = result.status === 'passed' ? 'passed' : result.status === 'blocked' ? 'blocked' : result.status === 'coverage_gap' ? 'coverage_gap' : 'failed';
+          const status = result.status === 'passed' ? 'passed' : result.status === 'blocked' ? 'blocked' : result.status === 'coverage_gap' ? 'coverage_gap' : result.status === 'inconclusive' ? 'inconclusive' : 'failed';
           scenarioResults.push({
             id: sc.id,
             environment: sc.environment,
             artifact_digest: artifactDigest,
             running_build_id: runningBuildId,
             status,
+            ...(sc.split ? { split: sc.split } : {}),
             detail: result.output.slice(0, 800) || result.status,
             evidence: join(evidenceDir, result.runId),
           });
@@ -451,6 +456,7 @@ export async function runReleaseGate(
             artifact_digest: artifactDigest,
             running_build_id: runningBuildId,
             status: 'blocked',
+            ...(sc.split ? { split: sc.split } : {}),
             detail: `feature scenario harness error: ${error instanceof Error ? error.message : String(error)}`.slice(0, 800),
             evidence: evidenceDir,
           });
@@ -495,7 +501,8 @@ export async function runReleaseGate(
         environment: sc.environment,
         artifact_digest: artifactDigest,
         running_build_id: runningBuildId,
-        status: assertionError ? 'failed' : 'passed',
+        status: res.error || [126, 127].includes(exitCode) ? 'blocked' : assertionError ? 'failed' : 'passed',
+        ...(sc.split ? { split: sc.split } : {}),
         detail: assertionError ? `${assertionError} | ${combinedLog}` : 'passed',
         evidence: outPath ? resolve(outPath) : absConfig,
       });
@@ -543,7 +550,7 @@ export async function runReleaseGate(
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 
-  const requiredScenarios = spec.scenarios.map((s) => ({ id: s.id, environment: s.environment }));
+  const requiredScenarios = spec.scenarios.map((s) => ({ id: s.id, environment: s.environment, ...(s.split ? { split: s.split } : {}) }));
   // Implicit required gate: wp debug.log must stay clean when wp-runtime is used.
   if (spec.clean_room.driver === 'wp-runtime' && !requiredScenarios.some((s) => s.id === 'wp-debug-log-clean')) {
     const debugResult = scenarioResults.find((s) => s.id === 'wp-debug-log-clean');
@@ -586,6 +593,7 @@ export async function runReleaseGate(
     ...(port ? { port } : {}),
     preflight: { clean: preflightResult.clean, in_sync: preflightResult.in_sync, versions: preflightResult.versions },
     decision,
+    flaky_scenarios: scenarioResults.filter((r) => r.status === 'inconclusive').map((r) => r.id),
     scenario_results: scenarioResults,
   }) as GateRunOutput;
 

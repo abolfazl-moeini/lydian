@@ -1,6 +1,6 @@
 {
   "name": "lydian",
-  "version": "0.2.1",
+  "version": "0.4.0",
   "type": "module",
   "bin": {
     "lydian": "./dist/bin/lydian.js"
@@ -21,6 +21,7 @@
     "dist",
     "recorder-extension/dist",
     "recorder-extension/manifest.json",
+    "scripts/visual-benchmark/fixtures",
     "README.md",
     "LICENSE"
   ],
@@ -29,8 +30,8 @@
     "prepack": "npm run build",
     "test": "vitest run",
     "test:fast": "vitest run tests/unit",
-    "test:contract": "vitest run tests/integration/asf-report-validation.test.ts tests/integration/asf-bridge.test.ts tests/integration/status-transport.test.ts tests/integration/visual-grounding.test.ts tests/integration/visual-release-gate.test.ts",
-    "test:e2e": "vitest run tests/integration/web-playwright.test.ts tests/integration/cucumber-runner.test.ts tests/integration/visual-e2e.test.ts",
+    "test:contract": "vitest run tests/integration/asf-report-validation.test.ts tests/integration/asf-bridge.test.ts tests/integration/status-transport.test.ts tests/integration/visual-grounding.test.ts tests/integration/visual-release-gate.test.ts tests/integration/visual-upgrade-contract.test.ts",
+    "test:e2e": "vitest run tests/integration/web-playwright.test.ts tests/integration/cucumber-runner.test.ts tests/integration/visual-e2e.test.ts tests/integration/visual-upgrade-e2e.test.ts tests/integration/accurate-sprint4-e2e.test.ts",
     "release:gate": "lydian release-gate --config release-gate.yaml --out release-gate.json --strict-release",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -42,6 +43,7 @@
   "dependencies": {
     "@cucumber/cucumber": "^13.3.0",
     "@playwright/test": "^1.65.1",
+    "fast-check": "^4.11.0",
     "fflate": "^0.8.3",
     "tsx": "^4.20.6",
     "xstate": "^5.33.4",

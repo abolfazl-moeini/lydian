@@ -15,7 +15,7 @@ import {
 // A finding outcome is decided here from measurements + approved thresholds only;
 // model output can never produce a 'failed' finding.
 
-export type FindingKind = 'clipping' | 'occlusion' | 'modal-absence' | 'gap' | 'overlap' | 'clutter' | 'vision-locate';
+export type FindingKind = 'clipping' | 'occlusion' | 'modal-absence' | 'gap' | 'overlap' | 'clutter' | 'vision-locate' | 'primary-cta-hierarchy' | 'tiny-target' | 'failure-diagnosis';
 export type FindingOutcome = 'passed' | 'failed' | 'advisory';
 
 export interface RuleFinding {
@@ -35,7 +35,7 @@ const finiteNumber = z.number().finite();
 
 export const VisualAuditFindingSchema = z.object({
   rule_id: z.string().regex(idPattern),
-  kind: z.enum(['clipping', 'occlusion', 'modal-absence', 'gap', 'overlap', 'clutter', 'vision-locate']),
+  kind: z.enum(['clipping', 'occlusion', 'modal-absence', 'gap', 'overlap', 'clutter', 'vision-locate', 'primary-cta-hierarchy', 'tiny-target', 'failure-diagnosis']),
   metric: z.string().min(1).max(64),
   value: finiteNumber,
   threshold: finiteNumber.optional(),

@@ -58,22 +58,87 @@ export function validateApiKeyEnvName(name: string): boolean {
   return KEY_ENV_PATTERN.test(name);
 }
 
-export function isLoopbackHost(hostname: string): boolean {
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]') return true;
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  return match !== null && Number(match[1]) === 127;
+function bareHost(hostname: string): string {
+  const lower = hostname.toLowerCase();
+  return lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
 }
 
-export function isPrivateOrLinkLocalHost(hostname: string): boolean {
-  if (hostname.endsWith('.local') || hostname === '0.0.0.0') return true;
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!match) return false;
-  const a = Number(match[1]); const b = Number(match[2]);
+function isIpv4(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+function isIpv4Loopback(host: string): boolean {
+  return isIpv4(host) && Number(host.split('.')[0]) === 127;
+}
+
+function isIpv4PrivateOrLinkLocal(host: string): boolean {
+  if (!isIpv4(host)) return false;
+  const [a, b] = host.split('.').map(Number) as [number, number];
   if (a === 10) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 169 && b === 254) return true;
   return false;
+}
+
+/** Expand an IPv6 literal (with `::` compression) to eight hextets, or null. */
+export function ipv6Hextets(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+  const parse = (part: string | undefined): number[] => part ? part.split(':').map((piece) => (/^[0-9a-f]{1,4}$/.test(piece) ? parseInt(piece, 16) : Number.NaN)) : [];
+  const head = parse(halves[0]);
+  const tail = halves.length === 2 ? parse(halves[1]) : [];
+  if (head.some(Number.isNaN) || tail.some(Number.isNaN)) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 0) return null;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4FromHextets(high: number, low: number): string {
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.');
+}
+
+/** IPv4 address embedded in an IPv4-mapped (`::ffff:`) or IPv4-compatible (`::`) IPv6 literal. */
+function embeddedIpv4(h: readonly number[]): string | undefined {
+  if (h.length !== 8) return undefined;
+  if (h.slice(0, 5).every((value) => value === 0) && (h[5] === 0xffff || h[5] === 0)) {
+    return ipv4FromHextets(h[6]!, h[7]!);
+  }
+  return undefined;
+}
+
+function ipv6IsLoopback(h: readonly number[]): boolean {
+  return h.length === 8 && h.slice(0, 7).every((value) => value === 0) && h[7] === 1;
+}
+
+function ipv6IsPrivateOrLinkLocal(h: readonly number[]): boolean {
+  if (h.length !== 8) return false;
+  if (h.every((value) => value === 0)) return true; // unspecified
+  if ((h[0]! & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((h[0]! & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
+  const embedded = embeddedIpv4(h);
+  return embedded !== undefined && isIpv4PrivateOrLinkLocal(embedded);
+}
+
+export function isLoopbackHost(hostname: string): boolean {
+  const host = bareHost(hostname);
+  if (host === 'localhost') return true;
+  if (isIpv4(host)) return isIpv4Loopback(host);
+  const hextets = ipv6Hextets(host);
+  if (!hextets) return false;
+  if (ipv6IsLoopback(hextets)) return true;
+  const embedded = embeddedIpv4(hextets);
+  return embedded !== undefined && isIpv4Loopback(embedded);
+}
+
+export function isPrivateOrLinkLocalHost(hostname: string): boolean {
+  const host = bareHost(hostname);
+  if (host.endsWith('.local') || host === '0.0.0.0') return true;
+  if (isIpv4(host)) return isIpv4PrivateOrLinkLocal(host);
+  const hextets = ipv6Hextets(host);
+  return hextets !== null && ipv6IsPrivateOrLinkLocal(hextets);
 }
 
 /** SSRF-hardened destination check for operator profiles (see config trust boundary). */

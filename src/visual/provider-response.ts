@@ -1,6 +1,17 @@
 import { z } from 'zod';
 import { validateNormalizedBBox } from './geometry.js';
 
+/** Remove an anchored ```/```json fence only; free text is left untouched. */
+export function stripCodeFence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('```')) return text;
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length < 2 || lines[lines.length - 1]!.trim() !== '```') return text;
+  const first = lines[0]!.trim();
+  if (first !== '```' && !/^```[a-zA-Z0-9_-]*$/.test(first)) return text;
+  return lines.slice(1, -1).join('\n');
+}
+
 export class ProviderResponseError extends Error {
   constructor(readonly code: string, message?: string) {
     super(message ?? code);
@@ -102,7 +113,9 @@ export function extractJsonContent(raw: unknown): unknown {
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw new ProviderResponseError('incomplete_response', 'provider returned no usable message');
   const choice = parsed.data.choices[0]!;
-  if (choice.message.refusal) throw new ProviderResponseError('incomplete_response', 'provider refused the request');
+  if (choice.message.refusal || choice.finish_reason === 'content_filter') {
+    throw new ProviderResponseError('policy_rejected', 'provider refused the request');
+  }
   if (choice.finish_reason === 'length') throw new ProviderResponseError('incomplete_response', 'provider output was truncated');
   const content = choice.message.content;
   const text = typeof content === 'string'
@@ -110,10 +123,35 @@ export function extractJsonContent(raw: unknown): unknown {
     : content?.find((part) => part.type === 'text')?.text;
   if (!text?.trim()) throw new ProviderResponseError('incomplete_response', 'provider returned empty content');
   try {
-    return JSON.parse(text) as unknown;
+    return JSON.parse(stripCodeFence(text)) as unknown;
   } catch {
     throw new ProviderResponseError('invalid_response', 'provider content is not JSON');
   }
+}
+
+export interface ProviderUsageTokens {
+  promptTokens?: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  cachedTokens?: number;
+}
+
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
+export function extractUsageTokens(raw: unknown): ProviderUsageTokens {
+  if (!raw || typeof raw !== 'object') return {};
+  const usage = (raw as { usage?: Record<string, unknown> }).usage;
+  if (!usage || typeof usage !== 'object') return {};
+  const details = (usage.completion_tokens_details ?? {}) as Record<string, unknown>;
+  const promptDetails = (usage.prompt_tokens_details ?? {}) as Record<string, unknown>;
+  const out: ProviderUsageTokens = {};
+  const prompt = tokenCount(usage.prompt_tokens); if (prompt !== undefined) out.promptTokens = prompt;
+  const completion = tokenCount(usage.completion_tokens); if (completion !== undefined) out.completionTokens = completion;
+  const reasoning = tokenCount(details.reasoning_tokens); if (reasoning !== undefined) out.reasoningTokens = reasoning;
+  const cached = tokenCount(promptDetails.cached_tokens); if (cached !== undefined) out.cachedTokens = cached;
+  return out;
 }
 
 export function extractUsageCostMicrousd(raw: unknown): number | null {
